@@ -103,6 +103,24 @@ impl HotKey {
         &self.key
     }
 
+    /// Whether any modifier is held.
+    pub fn has_modifiers(&self) -> bool {
+        self.modifiers.has_control()
+            || self.modifiers.has_alt()
+            || self.modifiers.has_shift()
+            || self.modifiers.has_platform()
+    }
+
+    /// Whether this hotkey is a bare key with no modifiers.
+    pub fn is_key_only(&self) -> bool {
+        !self.has_modifiers()
+    }
+
+    /// Format as a lowercase accelerator for config files and comparisons.
+    pub fn to_lowercase_string(&self) -> String {
+        self.to_string().to_lowercase()
+    }
+
     /// Parse a shortcut accelerator such as `"ctrl+shift+space"` or
     /// `"cmdorctrl+g"`. Modifiers must precede the single main key.
     ///
@@ -315,5 +333,25 @@ mod tests {
         let hotkey = HotKey::from_str("ctrl+space").unwrap();
         let global = hotkey.to_global_hotkey().unwrap();
         assert_eq!(global, global_hotkey::hotkey::HotKey::from_str("control+Space").unwrap());
+    }
+
+    #[test]
+    fn key_only_reports_no_modifiers() {
+        let hotkey = HotKey::from_str("f1").unwrap();
+        assert!(hotkey.is_key_only());
+        assert!(!hotkey.has_modifiers());
+    }
+
+    #[test]
+    fn modified_reports_has_modifiers() {
+        let hotkey = HotKey::from_str("ctrl+g").unwrap();
+        assert!(hotkey.has_modifiers());
+        assert!(!hotkey.is_key_only());
+    }
+
+    #[test]
+    fn lowercase_string_matches_display_lowercased() {
+        let hotkey = HotKey::from_str("ctrl+shift+space").unwrap();
+        assert_eq!(hotkey.to_lowercase_string(), hotkey.to_string().to_lowercase());
     }
 }

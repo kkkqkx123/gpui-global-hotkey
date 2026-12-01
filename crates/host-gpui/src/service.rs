@@ -40,6 +40,8 @@ struct Registration {
     action: Option<AnyAction>,
     /// A callback invoked on `Pressed` (and `Released` when present).
     handler: Option<Box<dyn FnMut(&mut App, HotkeyEvent) + Send + 'static>>,
+    /// Whether the OS currently reports this hotkey as held.
+    pressed: bool,
 }
 
 /// Messages delivered to the bridge task on the GPUI main thread.
@@ -192,6 +194,21 @@ impl GlobalHotkey {
         self.service.backend.is_available()
     }
 
+    /// Whether the given hotkey is already registered in this process.
+    pub fn is_registered(&self, hotkey: &HotKey) -> bool {
+        self.service.registry.lock().values().any(|r| &r.public == hotkey)
+    }
+
+    /// The number of currently registered hotkeys.
+    pub fn len(&self) -> usize {
+        self.service.registry.lock().len()
+    }
+
+    /// Whether no hotkey is currently registered.
+    pub fn is_empty(&self) -> bool {
+        self.service.registry.lock().is_empty()
+    }
+
     /// Register a global hotkey that dispatches a GPUI [`Action`](gpui::Action).
     ///
     /// When the app is unfocused, the action reaches the application-level
@@ -238,6 +255,9 @@ impl GlobalHotkey {
             );
         }
 
+        if self.service.registry.lock().values().any(|r| r.public == public) {
+            anyhow::bail!("hotkey already registered: {public}");
+        }
         let ghk = public.to_global_hotkey()?;
         // The OS grab runs on the main thread (this method runs there).
         self.service.backend.register_global(ghk)?;
@@ -249,6 +269,7 @@ impl GlobalHotkey {
                 public,
                 action,
                 handler,
+                pressed: false,
             },
         );
         Ok(HotkeyRegistration {
@@ -318,11 +339,17 @@ fn dispatch_event(
     let (action, public, handler) = {
         let mut registry = registry.lock();
         match registry.get_mut(&e.id) {
-            Some(registration) => (
-                registration.action.clone(),
-                registration.public.clone(),
-                registration.handler.take(),
-            ),
+            Some(registration) => {
+                if !global_hotkey_core::should_dispatch(registration.pressed, e.state) {
+                    return;
+                }
+                registration.pressed = matches!(e.state, HotkeyState::Pressed);
+                (
+                    registration.action.clone(),
+                    registration.public.clone(),
+                    registration.handler.take(),
+                )
+            }
             None => return,
         }
     };

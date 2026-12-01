@@ -76,6 +76,9 @@ impl Manager {
 
     pub(crate) fn register(&mut self, ghk: global_hotkey::hotkey::HotKey) -> Result<()> {
         self.check_thread()?;
+        if self.registered.contains_key(&ghk.id()) {
+            anyhow::bail!("hotkey already registered (id: {})", ghk.id());
+        }
         if let Some(m) = &self.inner {
             m.register(ghk)?;
             self.registered.insert(ghk.id(), ghk);

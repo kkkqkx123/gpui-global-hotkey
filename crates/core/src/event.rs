@@ -19,3 +19,33 @@ pub struct HotkeyEvent {
     /// Whether the hotkey was pressed or released.
     pub state: HotkeyState,
 }
+
+/// Whether an OS event on a tracked hotkey should reach application code.
+///
+/// The OS can repeat `Pressed` while a key is held and can deliver a `Released`
+/// without a matching `Pressed` when tracking started mid-press. Hosts keep one
+/// flag per registration and consult this rule before dispatching, so a hold
+/// triggers once and a stray release stays silent.
+pub fn should_dispatch(was_pressed: bool, state: HotkeyState) -> bool {
+    match state {
+        HotkeyState::Pressed => !was_pressed,
+        HotkeyState::Released => was_pressed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn press_edge_dispatches_once() {
+        assert!(should_dispatch(false, HotkeyState::Pressed));
+        assert!(!should_dispatch(true, HotkeyState::Pressed));
+    }
+
+    #[test]
+    fn release_only_after_press() {
+        assert!(should_dispatch(true, HotkeyState::Released));
+        assert!(!should_dispatch(false, HotkeyState::Released));
+    }
+}

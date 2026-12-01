@@ -16,6 +16,6 @@ mod event;
 mod hotkey;
 
 pub use backend::{GlobalHotkeyBackend, HotkeyBackend, PlatformHotkeyBackend};
-pub use event::{HotkeyEvent, HotkeyState};
+pub use event::{HotkeyEvent, HotkeyState, should_dispatch};
 pub use global_hotkey::hotkey::{Code, Modifiers};
 pub use hotkey::{HotKey, HotKeyModifiers};

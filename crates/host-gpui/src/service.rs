@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+use std::thread::{self, ThreadId};
 
 use anyhow::Result;
 use flume::Sender;
@@ -45,7 +46,7 @@ struct Registration {
 ///
 /// A single channel carries both OS events and control requests, so the bridge
 /// loop needs no `flume::select!` (which would require flume's opt-in `select`
-/// feature) — it just `recv()`s until the channel closes.
+/// feature).
 enum BridgeMsg {
     /// An OS hotkey event to dispatch.
     Event(GlobalHotKeyEvent),
@@ -68,9 +69,11 @@ struct GlobalHotkeyService {
     /// Shared registry of all currently-registered hotkeys (across *every*
     /// [`GlobalHotkey`] handle in the process).
     registry: Arc<Mutex<HashMap<u32, Registration>>>,
-    /// The sender side of the bridge channel; cloned into every registration so
-    /// its `Drop` can request unregistration.
+    /// The sender side of the bridge channel; used when a registration is
+    /// dropped off the creating thread.
     bridge_tx: Sender<BridgeMsg>,
+    /// Thread that created the backend; every OS call must run here.
+    owner: ThreadId,
 }
 
 impl GlobalHotkeyService {
@@ -106,21 +109,24 @@ impl GlobalHotkeyService {
             }));
         }
 
-        // Bridge task: runs on the GPUI main thread (the executor polls it
-        // there). The returned `Task` handle is intentionally dropped — dropping
-        // it does not cancel the spawned future, so the loop runs for the
-        // process lifetime.
+        // Bridge task runs on the GPUI main thread. The returned `Task` handle
+        // is intentionally dropped — dropping it does not cancel the spawned
+        // future, so the loop runs for the process lifetime. Async receive
+        // keeps the main thread responsive while idle.
         let app = cx.to_async();
         let registry_bridge = registry.clone();
+        let backend_bridge = backend.clone();
         let app_bridge = app.clone();
         let _bridge_task = cx.spawn(move |_cx: &mut AsyncApp| {
             let app = app_bridge;
             async move {
-                while let Ok(msg) = bridge_rx.recv() {
+                while let Ok(msg) = bridge_rx.recv_async().await {
                     match msg {
                         BridgeMsg::Event(e) => dispatch_event(&registry_bridge, &app, e),
                         BridgeMsg::Unregister(id) => {
-                            registry_bridge.lock().remove(&id).map(|r| r.ghk);
+                            if let Some(entry) = registry_bridge.lock().remove(&id) {
+                                let _ = backend_bridge.unregister_global(entry.ghk);
+                            }
                         }
                     }
                 }
@@ -131,7 +137,13 @@ impl GlobalHotkeyService {
             backend,
             registry,
             bridge_tx,
+            owner: thread::current().id(),
         }
+    }
+
+    fn unregister_now(&self, id: u32, ghk: global_hotkey::hotkey::HotKey) {
+        self.registry.lock().remove(&id);
+        let _ = self.backend.unregister_global(ghk);
     }
 }
 
@@ -227,8 +239,7 @@ impl GlobalHotkey {
         }
 
         let ghk = public.to_global_hotkey()?;
-        // The OS grab runs on the main thread (this method runs there); the
-        // bridge task only handles dispatch and unregistration bookkeeping.
+        // The OS grab runs on the main thread (this method runs there).
         self.service.backend.register_global(ghk)?;
         let id = ghk.id();
         self.service.registry.lock().insert(
@@ -242,24 +253,15 @@ impl GlobalHotkey {
         );
         Ok(HotkeyRegistration {
             id,
-            ctrl_tx: self.service.bridge_tx.clone(),
+            ghk,
+            service: self.service.clone(),
         })
     }
 
     /// Unregister every hotkey registered through this handle.
     pub fn clear(&self) {
-        let ghks: Vec<global_hotkey::hotkey::HotKey> = self
-            .service
-            .registry
-            .lock()
-            .values()
-            .map(|r| r.ghk)
-            .collect();
-        for ghk in ghks {
-            let _ = self.service.backend.unregister_global(ghk);
-        }
-        self.service.registry.lock().clear();
         let _ = self.service.backend.clear();
+        self.service.registry.lock().clear();
     }
 }
 
@@ -273,24 +275,29 @@ impl Drop for GlobalHotkey {
     }
 }
 
-/// A handle to one registered hotkey. Drop it to unregister; the request is
-/// forwarded to the bridge task (which runs on the main thread) so the OS call
-/// happens on the correct thread.
+/// A handle to one registered hotkey. Drop it to unregister. On the creating
+/// thread the OS grab is released synchronously, so an immediate re-register
+/// observes the release; off-thread drops forward to the bridge task.
 pub struct HotkeyRegistration {
     id: u32,
-    ctrl_tx: Sender<BridgeMsg>,
+    ghk: global_hotkey::hotkey::HotKey,
+    service: Arc<GlobalHotkeyService>,
 }
 
 impl HotkeyRegistration {
     /// Explicitly unregister this hotkey. Equivalent to dropping the handle.
     pub fn unregister(self) {
-        // `self` is moved in and dropped here, so `Drop` sends `Unregister`.
+        // `self` is moved in and dropped here; `Drop` releases the grab.
     }
 }
 
 impl Drop for HotkeyRegistration {
     fn drop(&mut self) {
-        let _ = self.ctrl_tx.send(BridgeMsg::Unregister(self.id));
+        if thread::current().id() == self.service.owner {
+            self.service.unregister_now(self.id, self.ghk);
+        } else {
+            let _ = self.service.bridge_tx.send(BridgeMsg::Unregister(self.id));
+        }
     }
 }
 

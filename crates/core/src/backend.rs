@@ -1,7 +1,9 @@
 //! The platform-agnostic [`HotkeyBackend`] trait and its `global-hotkey`
 //! implementation.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::thread::{self, ThreadId};
 
 use anyhow::Result;
 use global_hotkey::GlobalHotKeyManager;
@@ -14,7 +16,9 @@ use crate::hotkey::HotKey;
 /// Mirrors the connectivity check the `global-hotkey` x11 backend performs in
 /// its event thread, done up front so registration can short-circuit instead
 /// of blocking on a dead thread. Only meaningful on Linux; on other platforms
-/// the manager's own `new()` reports failure directly.
+/// the manager's own `new()` reports failure directly. This is a best-effort
+/// fast path: the display server can still disappear between the probe and the
+/// registration, in which case registration reports an error.
 #[cfg(target_os = "linux")]
 pub(crate) fn x11_available() -> bool {
     x11rb::connect(None).is_ok()
@@ -22,10 +26,9 @@ pub(crate) fn x11_available() -> bool {
 
 /// A platform global-hotkey implementation.
 ///
-/// Backends own native handles that belong to the host UI thread, so a backend
-/// is **not** `Send`: every operation must run on the thread that created it.
-/// Host adapters enforce this the same way they enforce their own application
-/// handle's thread affinity.
+/// Backends own native handles that belong to the host UI thread, so every
+/// operation must run on the thread that created the backend. Misuse from
+/// another thread returns an error instead of touching native handles.
 pub trait HotkeyBackend {
     /// Whether a working global-hotkey backend is present on this platform /
     /// session. Returns `false` when the OS cannot provide global hotkeys (e.g.
@@ -50,41 +53,66 @@ pub trait HotkeyBackend {
 /// grab (the crate's own `Drop` cleans up).
 pub(crate) struct Manager {
     pub(crate) inner: Option<GlobalHotKeyManager>,
+    registered: HashMap<u32, global_hotkey::hotkey::HotKey>,
+    owner: ThreadId,
 }
 
 impl Manager {
-    pub(crate) fn register(&self, ghk: global_hotkey::hotkey::HotKey) -> Result<()> {
+    pub(crate) fn new(inner: Option<GlobalHotKeyManager>) -> Self {
+        Self {
+            inner,
+            registered: HashMap::new(),
+            owner: thread::current().id(),
+        }
+    }
+
+    fn check_thread(&self) -> Result<()> {
+        if thread::current().id() == self.owner {
+            Ok(())
+        } else {
+            anyhow::bail!("global-hotkey operation must run on the creating thread")
+        }
+    }
+
+    pub(crate) fn register(&mut self, ghk: global_hotkey::hotkey::HotKey) -> Result<()> {
+        self.check_thread()?;
         if let Some(m) = &self.inner {
             m.register(ghk)?;
+            self.registered.insert(ghk.id(), ghk);
         }
         Ok(())
     }
 
-    pub(crate) fn unregister(&self, ghk: global_hotkey::hotkey::HotKey) -> Result<()> {
+    pub(crate) fn unregister(&mut self, ghk: global_hotkey::hotkey::HotKey) -> Result<()> {
+        self.check_thread()?;
         if let Some(m) = &self.inner {
+            // Removing first keeps the ledger consistent when the OS call fails.
+            self.registered.remove(&ghk.id());
             m.unregister(ghk)?;
         }
         Ok(())
     }
 
-    pub(crate) fn clear(&self) -> Result<()> {
+    pub(crate) fn clear(&mut self) -> Result<()> {
+        self.check_thread()?;
         if let Some(m) = &self.inner {
-            // `global-hotkey` has no "unregister everything" call; dropping the
-            // manager would release every grab, but only the grabs this backend
-            // owns should be released. The host adapter walks its own registry
-            // and unregisters per entry, so this path is only a last resort.
-            let _ = m;
+            let owned: Vec<global_hotkey::hotkey::HotKey> =
+                self.registered.values().copied().collect();
+            self.registered.clear();
+            for ghk in owned {
+                m.unregister(ghk)?;
+            }
+        } else {
+            self.registered.clear();
         }
         Ok(())
     }
 }
 
-// SAFETY: the manager is only ever accessed on the host UI thread. Every
-// `register` / `unregister` / `clear` call originates from the host adapter
-// (directly or through its bridge task), both of which run on that thread.
-// The `unsafe impl`s let the non-`Send` manager be shared behind
-// `Arc<Mutex<_>>` with the bridge channel, whose receiving end the host pumps
-// on the UI thread. This mirrors tauri's `global-shortcut` plugin.
+// SAFETY: every method checks the creating thread before touching native
+// handles, so sharing behind `Arc<Mutex<_>>` with the host bridge task (which
+// runs on the same thread) degrades misuse into an error rather than data race.
+// This mirrors tauri's `global-shortcut` plugin.
 unsafe impl Send for Manager {}
 unsafe impl Sync for Manager {}
 
@@ -94,10 +122,16 @@ unsafe impl Sync for Manager {}
 /// `None` and reports `is_available() == false`; registration then returns an
 /// error (rather than silently succeeding) so the application still starts and
 /// can react to the failure.
+#[derive(Clone)]
 pub struct GlobalHotkeyBackend {
     manager: Option<Arc<Mutex<Manager>>>,
     available: bool,
 }
+
+/// The backend type in use for the current platform. A single wrapper covers
+/// every target because the underlying crate already dispatches to the native
+/// mechanism and falls back to unavailable where unsupported.
+pub type PlatformHotkeyBackend = GlobalHotkeyBackend;
 
 impl GlobalHotkeyBackend {
     /// Build the OS backend for the current platform.
@@ -135,9 +169,7 @@ impl GlobalHotkeyBackend {
         }
         match GlobalHotKeyManager::new() {
             Ok(manager) => (
-                Some(Arc::new(Mutex::new(Manager {
-                    inner: Some(manager),
-                }))),
+                Some(Arc::new(Mutex::new(Manager::new(Some(manager))))),
                 true,
             ),
             Err(error) => {

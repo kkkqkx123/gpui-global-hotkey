@@ -71,9 +71,11 @@ global-hotkey-host-gpui = { version = "0.1", default-features = false, features 
 
 ## 平台说明
 
-- **Linux**：仅 X11。无 XWayland 的纯 Wayland 会话会在初始化时通过 X11 连通性探测识别，`is_available()` 为 `false`，注册直接返回错误（绝不会阻塞在后台已死的线程上）。X11 **同时**产生 `Pressed` 与 `Released`。
-- **macOS**：Carbon `RegisterEventHotKey`——无需辅助功能权限。
-- **Windows**：在主线程消息循环上 `RegisterHotKey`。
+- **Linux**：仅 X11。无 XWayland 的纯 Wayland 会话会在初始化时通过 X11 连通性探测识别，`is_available()` 为 `false`，注册直接返回错误（绝不会阻塞在后台已死的线程上）。探测只是尽力而为的快速失败：服务仍可能在探测与注册之间消失，此时注册返回错误。X11 **同时**产生 `Pressed` 与 `Released`。
+- **macOS**：Carbon `RegisterEventHotKey`——无需辅助功能权限。平台修饰键展示为 `Cmd`。
+- **Windows**：在主线程消息循环上 `RegisterHotKey`。平台修饰键与 Linux 一样展示为 `Super`。
+- 跨平台别名（`cmdorctrl` 及其变体）在 macOS 落到平台修饰键，在其他平台落到控制键。显式的 `meta`/`cmd`/`super` 恒为平台修饰键。
+- 线程亲和：后端创建与注册/注销须在同一线程（通常为 GPUI 主线程），跨线程调用直接返回错误。创建线程上丢弃注册句柄会同步释放系统抓键，紧随其后的重注册可观察到释放。
 - 进程内所有 `GlobalHotkey` 句柄**共享同一个**进程级服务（后端 + 注册表 + 桥接任务）。该服务在首次 `new` 时创建，并随进程生命周期常驻——因为底层事件处理器是进程级 `OnceCell`，无法被重置。
 
 ## 示例

@@ -93,10 +93,21 @@ global-hotkey-host-gpui = { version = "0.1", default-features = false, features 
 
 - **Linux**: X11 only. A Wayland session without XWayland is detected up front
   via an X11 connectivity probe, so `is_available() == false` and registration
-  fails with an error (it never blocks on a dead backend thread). X11 delivers
-  **both** `Pressed` and `Released`.
+  fails with an error (it never blocks on a dead backend thread). The probe is a
+  best-effort fast path: the server can still disappear before registration, in
+  which case registration reports the failure. X11 delivers **both** `Pressed`
+  and `Released`.
 - **macOS**: Carbon `RegisterEventHotKey` — no Accessibility permission needed.
-- **Windows**: `RegisterHotKey` on the main thread's message loop.
+  The platform modifier displays as `Cmd`.
+- **Windows**: `RegisterHotKey` on the main thread's message loop. The platform
+  modifier displays as `Super` (as on Linux).
+- The cross-platform alias (`cmdorctrl` and siblings) lands on the platform
+  modifier on macOS and on control elsewhere. Explicit `meta`/`cmd`/`super`
+  always means the platform modifier.
+- Thread affinity: create the backend and register/unregister on the same thread
+  (normally the GPUI main thread). Off-thread use returns an error instead of
+  touching native handles. Dropping a registration on the creating thread
+  releases the OS grab synchronously, so an immediate re-register observes it.
 - Every `GlobalHotkey` handle in a process shares **one** process-wide service
   (backend + registry + bridge task). The service is created on the first `new`
   call and is resident for the process lifetime, because the underlying event

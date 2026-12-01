@@ -106,9 +106,11 @@ impl HotKey {
     /// Parse a shortcut accelerator such as `"ctrl+shift+space"` or
     /// `"cmdorctrl+g"`. Modifiers must precede the single main key.
     ///
-    /// Supported modifier tokens: `control`/`ctrl`, `alt`/`option`,
-    /// `shift`, and `platform`/`meta`/`cmd`/`command`/`super`/`win`/
-    /// `cmdorctrl`/`commandorcontrol`.
+    /// Supported modifier tokens: `control`/`ctrl`, `alt`/`option`, `shift`,
+    /// explicit platform (`platform`/`meta`/`cmd`/`command`/`super`/`win`) and
+    /// the cross-platform alias (`cmdorctrl`/`commandorcontrol` and siblings).
+    /// The alias lands on the platform modifier on macOS and on control
+    /// elsewhere, matching the underlying shortcut convention.
     pub fn from_str(s: &str) -> anyhow::Result<Self> {
         let mut modifiers = HotKeyModifiers::new();
         let mut key: Option<String> = None;
@@ -127,8 +129,16 @@ impl HotKey {
                 "control" | "ctrl" => modifiers.control(true),
                 "alt" | "option" => modifiers.alt(true),
                 "shift" => modifiers.shift(true),
-                "platform" | "meta" | "cmd" | "command" | "super" | "win" | "windows"
-                | "cmdorctrl" | "commandorcontrol" => modifiers.platform(true),
+                "platform" | "meta" | "cmd" | "command" | "super" | "win" | "windows" => {
+                    modifiers.platform(true)
+                }
+                "cmdorctrl" | "commandorcontrol" | "commandorctrl" | "cmdorcontrol" => {
+                    if cfg!(target_os = "macos") {
+                        modifiers.platform(true);
+                    } else {
+                        modifiers.control(true);
+                    }
+                }
                 other => key = Some(other.to_string()),
             }
         }
@@ -142,29 +152,29 @@ impl HotKey {
 
     /// Convert this hotkey into the `global-hotkey` crate's `HotKey`.
     ///
-    /// The underlying string parser (which understands the full key table) is
-    /// reused by rebuilding an accelerator string and parsing it: the
-    /// modifier order is fixed and the key is upper-cased to match the
-    /// parser's case-insensitive `KeyA` / `ArrowLeft` / `Space` / `F1`
-    /// aliases.
+    /// Modifiers are built directly; the key table itself is reused by
+    /// parsing the single key through the underlying parser, so `KeyA` /
+    /// `ArrowLeft` / `Space` / `F1` aliases keep working without duplicating
+    /// the table here.
     pub fn to_global_hotkey(&self) -> anyhow::Result<global_hotkey::hotkey::HotKey> {
-        let mut s = String::new();
+        use global_hotkey::hotkey::Modifiers;
+
+        let mut mods = Modifiers::empty();
         if self.modifiers.has_shift() {
-            s.push_str("shift+");
+            mods.insert(Modifiers::SHIFT);
         }
         if self.modifiers.has_control() {
-            s.push_str("control+");
+            mods.insert(Modifiers::CONTROL);
         }
         if self.modifiers.has_alt() {
-            s.push_str("alt+");
+            mods.insert(Modifiers::ALT);
         }
         if self.modifiers.has_platform() {
-            s.push_str("meta+");
+            mods.insert(Modifiers::META);
         }
-        s.push_str(&self.key.to_ascii_uppercase());
-
-        global_hotkey::hotkey::HotKey::from_str(&s)
-            .map_err(|e| anyhow::anyhow!("invalid hotkey {s:?}: {e}"))
+        let probe = global_hotkey::hotkey::HotKey::from_str(&self.key)
+            .map_err(|e| anyhow::anyhow!("invalid hotkey {:?}: {e}", self.key))?;
+        Ok(global_hotkey::hotkey::HotKey::new(Some(mods), probe.key))
     }
 }
 
@@ -202,7 +212,11 @@ impl std::fmt::Display for HotKey {
             if wrote {
                 write!(f, "+")?;
             }
-            write!(f, "Super")?;
+            if cfg!(target_os = "macos") {
+                write!(f, "Cmd")?;
+            } else {
+                write!(f, "Super")?;
+            }
             wrote = true;
         }
         if wrote {
@@ -260,6 +274,28 @@ mod tests {
     }
 
     #[test]
+    fn display_renders_platform_per_os() {
+        let hotkey = HotKey::from_str("platform+g").unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(hotkey.to_string(), "Cmd+g");
+        } else {
+            assert_eq!(hotkey.to_string(), "Super+g");
+        }
+    }
+
+    #[test]
+    fn parse_cmdorctrl_lands_per_os() {
+        let hotkey = HotKey::from_str("cmdorctrl+g").unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(hotkey.modifiers().has_platform());
+            assert!(!hotkey.modifiers().has_control());
+        } else {
+            assert!(hotkey.modifiers().has_control());
+            assert!(!hotkey.modifiers().has_platform());
+        }
+    }
+
+    #[test]
     fn macro_builds_hotkey() {
         let hotkey = hotkey!(control | alt => "g");
         assert!(hotkey.modifiers().has_control());
@@ -272,5 +308,12 @@ mod tests {
         let hotkey = HotKey::from_str("ctrl+alt+g").unwrap();
         let global = hotkey.to_global_hotkey().unwrap();
         assert_eq!(global, global_hotkey::hotkey::HotKey::from_str("control+alt+KeyG").unwrap());
+    }
+
+    #[test]
+    fn round_trip_keeps_named_keys() {
+        let hotkey = HotKey::from_str("ctrl+space").unwrap();
+        let global = hotkey.to_global_hotkey().unwrap();
+        assert_eq!(global, global_hotkey::hotkey::HotKey::from_str("control+Space").unwrap());
     }
 }

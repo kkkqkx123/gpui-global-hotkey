@@ -1,13 +1,13 @@
-//! Windowless verification probe for `gpui-global-hotkey`.
+//! Windowless verification probe for `global-hotkey-host-gpui`.
 //!
 //! No window is opened; every mode exits with a status code so scripted checks
 //! (xvfb + xdotool on Linux, manual runs elsewhere) can assert on it:
 //!
 //! ```sh
-//! cargo run -p hotkey_probe -- --probe
-//! cargo run -p hotkey_probe -- --register [--hotkey ctrl+alt+g] [--timeout 10]
-//! cargo run -p hotkey_probe -- --unregister [--hotkey ctrl+alt+g]
-//! cargo run -p hotkey_probe -- --conflict [--hotkey ctrl+alt+g]
+//! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --probe
+//! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --register [--hotkey ctrl+alt+g] [--timeout 10]
+//! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --unregister [--hotkey ctrl+alt+g]
+//! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --conflict [--hotkey ctrl+alt+g]
 //! ```
 //!
 //! Exit codes: 0 = the asserted behavior held, 1 = it did not (timeout, a
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_global_hotkey::{GlobalHotkey, HotKey};
+use global_hotkey_host_gpui::{GlobalHotkey, HotKey};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);

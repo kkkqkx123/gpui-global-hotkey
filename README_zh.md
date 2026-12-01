@@ -1,11 +1,10 @@
-# gpui-global-hotkey
+# global-hotkey
 
-为 [GPUI](https://gpui.rs) 应用提供**系统级全局快捷键**：即使应用处于后台、没有焦点窗口，
-组合键也能触发。OS 按键事件被桥接回 GPUI 主线程，最终以 GPUI [`Action`] 或普通回调的形式派发。
+为应用提供**系统级全局快捷键**，拆分为框架无关内核与轻量宿主适配层：即使应用处于后台、没有焦点窗口，组合键也能触发。
 
-本仓库是**独立子仓库**（与 `gpui-autostart` / `gpui-tray` 同模式），通过 git submodule
-挂载到 [`gpui-kit`](https://github.com/kkkqkx123/gpui-kit) 的 `crates/global-hotkey`。
-它**不是** `gpui-kit` 工作区的成员。
+- `global-hotkey-core`：不依赖任何 UI 框架。拥有快捷键模型（`HotKey` 解析、格式化与转换）与经由跨平台 `global-hotkey` crate 的 OS 级注册（Windows / macOS / Linux(X11) 支持，外加 no-op 兜底）。
+- `global-hotkey-host-gpui`：GPUI 适配层。OS 按键事件被桥接回 GPUI 主线程，以 GPUI [`Action`] 或普通回调的形式派发，因此后台快捷键的行为与应用菜单、快捷键路径一致。
+- 当平台无法提供全局快捷键时，`is_available()` 为 `false`，注册调用直接返回错误而非挂起，应用照常启动。
 
 ## 工作原理
 
@@ -13,7 +12,7 @@
   GPUI 主线程                                 OS 回调线程（非 GPUI）
   ──────────────                             ──────────────────────
   GlobalHotkey::new(cx)
-    • 创建 manager（global-hotkey）
+    • 后端（global-hotkey-core）
     • flume 通道 + bridge task                Windows  WM_HOTKEY
     • 注册表 id → Registration                macOS    Carbon 事件
   register / on_hotkey / unregister           Linux    x11rb XGrabKey
@@ -21,28 +20,18 @@
     → App::dispatch_action / 回调
 ```
 
-原生平台线程只负责 `send` 事件；所有 GPUI 状态访问（`dispatch_action`、回调）都发生在主线程的
-`flume` 桥接中，与 `gpui-tray` 完全一致。OS 抓键由跨平台
-[`global-hotkey`](https://github.com/tauri-apps/global-hotkey) crate 完成，因此本 crate 开箱即支持
-Windows / macOS / Linux(X11)（并带 no-op 兜底：当平台无法提供全局快捷键时 `is_available()` 为
-`false`，注册会返回错误而非挂起，应用照常启动）。
-
-## GPUI flavor 选择
-
-三选一（关闭 default features 可选其他）：
-
-| feature     | GPUI 来源                        |
-| ----------- | --------------------------------- |
-| `gpui-kit`  | `gpui-pre`（GPUI Kit）— 默认 |
-| `gpui`      | 上游 Zed GPUI（git rev）          |
-| `gpui-ce`   | GPUI Community Edition 0.3.0      |
-
-所选 flavor 必须与宿主应用编译所用的 GPUI 一致。
+原生平台线程只负责 `send` 事件；所有 GPUI 状态访问（`dispatch_action`、回调）都发生在主线程的 `flume` 桥接中，与 `tray-host-gpui` 完全一致。
 
 ## 用法
 
+```toml
+[dependencies]
+gpui-kit = "0.8"
+global-hotkey-host-gpui = { version = "0.1", default-features = false, features = ["gpui-kit"] }
+```
+
 ```rust,ignore
-use gpui_global_hotkey::{GlobalHotkey, HotKey};
+use global_hotkey_host_gpui::{GlobalHotkey, HotKey};
 use gpui_kit::*;
 
 actions!(demo, [ShowWindow, Quit]);
@@ -57,24 +46,50 @@ fn main() {
 
         // 回调形式，可感知 Pressed / Released。
         let _r2 = hk.on_hotkey_with(HotKey::from_str("ctrl+alt+q").unwrap(), |cx, ev| {
-            if ev.state == gpui_global_hotkey::HotkeyState::Pressed { cx.quit(); }
+            if ev.state == global_hotkey_host_gpui::HotkeyState::Pressed { cx.quit(); }
         });
     });
 }
 ```
 
-`HotKey` 可解析快捷键字符串（`"ctrl+shift+space"`、`"cmdorctrl+g"`），也可由 GPUI `Keystroke`
-转换，并支持 `Display`。`hotkey!` 宏可按标志构造：`hotkey!(control | alt => "g")`。
+`HotKey` 可解析快捷键字符串（`"ctrl+shift+space"`、`"cmdorctrl+g"`），可经 `hotkey_from_keystroke` 由 GPUI `Keystroke` 转换，并支持 `Display`。`hotkey!` 宏可按标志构造：`hotkey!(control | alt => "g")`。
+
+框架无关程序直接使用 `global-hotkey-core`：用 `GlobalHotkeyBackend::new` 构造后端，注册 `HotKey`，在自己的泵送循环里读取 OS 事件。
+
+## 选择 GPUI flavor（仅 host crate）
+
+恰好选择一个，且必须与应用自身构建所用的 GPUI 一致——host 接受该 flavor 的 `gpui::App` 并分发该 flavor 的 `Action`。`global-hotkey-core` 没有 flavor：它完全不依赖 UI 框架。
+
+| Feature     | 绑定的 GPUI                          |
+| ----------- | ------------------------------------ |
+| `gpui-kit`  | GPUI Kit 快照（`gpui-pre`）——默认     |
+| `gpui-fast` | GPUI Fast（`gpui-fast`）              |
+
+```toml
+global-hotkey-host-gpui = { version = "0.1", default-features = false, features = ["gpui-fast"] }
+```
 
 ## 平台说明
 
-- **Linux**：仅 X11。无 XWayland 的纯 Wayland 会话会在初始化时通过 X11 连通性探测识别，
-  `is_available()` 为 `false`，注册直接返回错误（绝不会阻塞在后台已死的线程上）。X11 **同时**产生
-  `Pressed` 与 `Released`。
-- **macOS**：Carbon `RegisterEventHotKey` —— 无需辅助功能权限。
+- **Linux**：仅 X11。无 XWayland 的纯 Wayland 会话会在初始化时通过 X11 连通性探测识别，`is_available()` 为 `false`，注册直接返回错误（绝不会阻塞在后台已死的线程上）。X11 **同时**产生 `Pressed` 与 `Released`。
+- **macOS**：Carbon `RegisterEventHotKey`——无需辅助功能权限。
 - **Windows**：在主线程消息循环上 `RegisterHotKey`。
-- 进程内所有 `GlobalHotkey` 句柄**共享同一个**进程级服务（管理器 + 注册表 + 桥接任务）。该服务在首次
-  `new` 时创建，并随进程生命周期常驻——因为底层事件处理器是进程级 `OnceCell`，无法被重置。
+- 进程内所有 `GlobalHotkey` 句柄**共享同一个**进程级服务（后端 + 注册表 + 桥接任务）。该服务在首次 `new` 时创建，并随进程生命周期常驻——因为底层事件处理器是进程级 `OnceCell`，无法被重置。
+
+## 示例
+
+`hotkey_demo` 注册一个系统级快捷键（`Ctrl+Alt+G`），可从后台唤出窗口：
+
+```bash
+cargo run -p hotkey-gpui-examples --bin hotkey_demo
+```
+
+`hotkey_probe` 是无窗口验证探针（register / unregister / conflict / availability），以退出码供脚本断言：
+
+```bash
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --probe
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --register
+```
 
 ## 许可证
 

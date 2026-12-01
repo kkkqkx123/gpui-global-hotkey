@@ -1,0 +1,31 @@
+[package]
+name = "global-hotkey-host-gpui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "GPUI host adapter for the framework-free global-hotkey core"
+
+[features]
+default = ["gpui-kit"]
+# Select exactly one GPUI flavor; `lib.rs` rejects any other combination.
+# The selected flavor must match the GPUI the host application builds against,
+# because every operation takes that flavor's `gpui::App`.
+gpui-kit = ["dep:gpui-kit-backend"]
+gpui-fast = ["dep:gpui-fast-backend"]
+
+[dependencies]
+global-hotkey-core.workspace = true
+global-hotkey.workspace = true
+anyhow.workspace = true
+flume.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+# These packages also name their Rust library `gpui`, so use explicit aliases.
+gpui-kit-backend = { workspace = true, optional = true }
+gpui-fast-backend = { workspace = true, optional = true }
+
+[dev-dependencies]
+static_assertions.workspace = true
+
+[lints]
+workspace = true

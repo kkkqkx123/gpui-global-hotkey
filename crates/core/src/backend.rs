@@ -12,9 +12,9 @@ use crate::hotkey::HotKey;
 /// Probe whether an X11 server is reachable (a pure-Wayland session has none).
 ///
 /// Mirrors the connectivity check the `global-hotkey` x11 backend performs in
-/// its event thread, done up front so we can short-circuit registration instead
-/// of blocking on a dead thread. Only meaningful on Linux; on other platforms the
-/// manager's own `new()` reports failure directly.
+/// its event thread, done up front so registration can short-circuit instead
+/// of blocking on a dead thread. Only meaningful on Linux; on other platforms
+/// the manager's own `new()` reports failure directly.
 #[cfg(target_os = "linux")]
 pub(crate) fn x11_available() -> bool {
     x11rb::connect(None).is_ok()
@@ -22,9 +22,10 @@ pub(crate) fn x11_available() -> bool {
 
 /// A platform global-hotkey implementation.
 ///
-/// Backends own native handles that belong to the GPUI main thread, so a backend
-/// is **not** `Send`: every operation must run on the thread that created it
-/// (the GPUI main thread), exactly like [`gpui::App`](gpui::App) itself.
+/// Backends own native handles that belong to the host UI thread, so a backend
+/// is **not** `Send`: every operation must run on the thread that created it.
+/// Host adapters enforce this the same way they enforce their own application
+/// handle's thread affinity.
 pub trait HotkeyBackend {
     /// Whether a working global-hotkey backend is present on this platform /
     /// session. Returns `false` when the OS cannot provide global hotkeys (e.g.
@@ -69,22 +70,21 @@ impl Manager {
     pub(crate) fn clear(&self) -> Result<()> {
         if let Some(m) = &self.inner {
             // `global-hotkey` has no "unregister everything" call; dropping the
-            // manager would release every grab, but we only want to release the
-            // grabs this backend owns. The public `GlobalHotkey::clear` walks its
-            // own registry and calls `unregister_global` per entry, so this path
-            // is only used as a last resort.
+            // manager would release every grab, but only the grabs this backend
+            // owns should be released. The host adapter walks its own registry
+            // and unregisters per entry, so this path is only a last resort.
             let _ = m;
         }
         Ok(())
     }
 }
 
-// SAFETY: the manager is only ever accessed on the GPUI main thread. Every
-// `register` / `unregister` / `clear` call originates from `GlobalHotkey` (or
-// the bridge task), both of which run on that thread. The `unsafe impl`s let the
-// non-`Send` manager be shared behind `Arc<Mutex<_>>` with the bridge task, which
-// the GPUI executor polls on the main thread. This mirrors tauri's
-// `global-shortcut` plugin.
+// SAFETY: the manager is only ever accessed on the host UI thread. Every
+// `register` / `unregister` / `clear` call originates from the host adapter
+// (directly or through its bridge task), both of which run on that thread.
+// The `unsafe impl`s let the non-`Send` manager be shared behind
+// `Arc<Mutex<_>>` with the bridge channel, whose receiving end the host pumps
+// on the UI thread. This mirrors tauri's `global-shortcut` plugin.
 unsafe impl Send for Manager {}
 unsafe impl Sync for Manager {}
 
@@ -100,8 +100,51 @@ pub struct GlobalHotkeyBackend {
 }
 
 impl GlobalHotkeyBackend {
-    pub(crate) fn new(manager: Option<Arc<Mutex<Manager>>>, available: bool) -> Self {
+    /// Build the OS backend for the current platform.
+    ///
+    /// On Linux this probes X11 first, so a pure-Wayland session (no XWayland)
+    /// reports `available == false` instead of blocking later in `register`
+    /// (the upstream x11 thread would never reply). On other supported
+    /// platforms `GlobalHotKeyManager::new` itself reports failure.
+    /// Unsupported targets yield `(None, false)` without touching the OS.
+    pub fn new() -> Self {
+        let supported = cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+        ));
+
+        let (manager, available) = if supported {
+            Self::make_manager()
+        } else {
+            (None, false)
+        };
         Self { manager, available }
+    }
+
+    /// Try to construct the `global-hotkey` manager; on failure report
+    /// unavailable instead of failing, so the application still starts.
+    fn make_manager() -> (Option<Arc<Mutex<Manager>>>, bool) {
+        #[cfg(target_os = "linux")]
+        if !x11_available() {
+            return (None, false);
+        }
+        match GlobalHotKeyManager::new() {
+            Ok(manager) => (
+                Some(Arc::new(Mutex::new(Manager {
+                    inner: Some(manager),
+                }))),
+                true,
+            ),
+            Err(error) => {
+                log::warn!("global-hotkey manager unavailable: {error}");
+                (None, false)
+            }
+        }
     }
 
     /// Register a `global-hotkey` `HotKey` directly (no string round-trip).
@@ -109,7 +152,7 @@ impl GlobalHotkeyBackend {
     /// Returns an error when no backend is available (e.g. a Wayland session with
     /// no X11), so callers get a clear failure instead of a silent no-op — and
     /// never block on the underlying x11 thread, which would hang the caller.
-    pub(crate) fn register_global(&self, ghk: global_hotkey::hotkey::HotKey) -> Result<()> {
+    pub fn register_global(&self, ghk: global_hotkey::hotkey::HotKey) -> Result<()> {
         match &self.manager {
             Some(m) => m.lock().register(ghk),
             None => anyhow::bail!(
@@ -120,11 +163,17 @@ impl GlobalHotkeyBackend {
     }
 
     /// Unregister a `global-hotkey` `HotKey` directly.
-    pub(crate) fn unregister_global(&self, ghk: global_hotkey::hotkey::HotKey) -> Result<()> {
+    pub fn unregister_global(&self, ghk: global_hotkey::hotkey::HotKey) -> Result<()> {
         if let Some(m) = &self.manager {
             m.lock().unregister(ghk)?;
         }
         Ok(())
+    }
+}
+
+impl Default for GlobalHotkeyBackend {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

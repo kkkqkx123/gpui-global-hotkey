@@ -1,116 +1,39 @@
-//! # gpui-global-hotkey
+//! The GPUI-side global-hotkey service: process-wide singleton, bridge task,
+//! action dispatch and callback invocation.
 //!
-//! System-wide **global hotkeys** for [GPUI](https://gpui.rs) applications: shortcuts
-//! that fire even when the app is in the background or has no focused window.
-//! OS key events are bridged back to the GPUI main thread and dispatched either
-//! as a GPUI [`Action`](gpui::Action) or through a plain callback.
-//!
-//! The architecture follows [`gpui-tray`](https://github.com/kkkqkx123/gpui-tray):
-//! a thin wrapper over the cross-platform [`global-hotkey`] crate registers the
-//! OS grabs, and a `flume` channel carries events across the thread boundary to a
-//! bridge task that runs on the GPUI main thread (`cx.spawn` + `AsyncApp::update`
-//! + `App::dispatch_action`). The native platform threads only ever `send` events;
-//! all GPUI state access happens on the main thread.
-//!
-//! ## Process-wide singleton
-//!
-//! The OS-level event handler in `global-hotkey` (`GlobalHotKeyEvent::
-//! set_event_handler`) is a process-global `OnceCell`: it can be installed exactly
-//! once per process, and a second installation is silently ignored. To avoid the
-//! silent event loss that a naive per-instance design would suffer, this crate
-//! backs *every* [`GlobalHotkey`] handle with a single process-wide
-//! [`GlobalHotkeyService`] (created on the first `new` call and shared by all
-//! handles). The service is accordingly resident for the lifetime of the process.
-//!
-//! ## GPUI flavors
-//!
-//! Select exactly one flavor: `gpui-kit` (default, GPUI Kit's `gpui-pre` types),
-//! `gpui` (upstream Zed GPUI), or `gpui-ce` (GPUI Community Edition). Disable
-//! default features when selecting an alternative. The selected flavor must match
-//! the GPUI the host application builds against, because every operation takes
-//! that flavor's `gpui::App`.
-//!
-//! ## Availability & platform notes
-//!
-//! `is_available()` reports whether a working backend exists on the current
-//! platform / session. On Linux it probes X11 connectivity up front, so a pure
-//! Wayland session (no XWayland) reports `false` and every registration call
-//! fails with an error instead of hanging. When `is_available()` is `false`,
-//! [`GlobalHotkey::new`] still succeeds (the app starts normally) but
-//! `on_hotkey` / `register` return an error.
-//!
-//! ## Example
-//!
-//! ```ignore
-//! use gpui_global_hotkey::{GlobalHotkey, HotKey};
-//! use gpui_kit::*;
-//!
-//! actions!(demo, [ShowWindow, Quit]);
-//!
-//! fn main() {
-//!     gpui_kit::application().run(|cx| {
-//!         gpui_kit::init(cx);
-//!         let hk = GlobalHotkey::new(cx).expect("global hotkey");
-//!         println!("available: {}", hk.is_available());
-//!
-//!         // Dispatch a GPUI Action (reaches `App::on_action` when no window is focused).
-//!         let _r1 = hk.on_hotkey(HotKey::from_str("ctrl-alt-g").unwrap(), ShowWindow);
-//!
-//!         // Callback form, aware of Pressed / Released.
-//!         let _r2 = hk.on_hotkey_with(HotKey::from_str("ctrl-alt-m").unwrap(), |cx, ev| {
-//!             if ev.state == gpui_global_hotkey::HotkeyState::Pressed {
-//!                 cx.quit();
-//!             }
-//!         });
-//!     });
-//! }
-//! ```
-
-#[cfg(all(feature = "gpui-kit", feature = "gpui-fast"))]
-compile_error!(
-    "features `gpui-kit` and `gpui-fast` are mutually exclusive; use default-features = false and select exactly one backend"
-);
-#[cfg(not(any(feature = "gpui-kit", feature = "gpui-fast")))]
-compile_error!("enable exactly one of the `gpui-kit` or `gpui-fast` features");
-
-// Every flavor publishes the same `gpui` API under a renamed dependency, so the
-// selected one is aliased to `gpui` here.
-#[cfg(all(feature = "gpui-kit", not(feature = "gpui-fast")))]
-extern crate gpui_kit_backend as gpui;
-#[cfg(all(feature = "gpui-fast", not(feature = "gpui-kit")))]
-extern crate gpui_fast_backend as gpui;
-
-mod backend;
-mod event;
-mod hotkey;
-mod platform;
-
-pub use backend::HotkeyBackend;
-pub use event::{HotkeyEvent, HotkeyState};
-pub use hotkey::HotKey;
-pub use platform::{GlobalHotkeyBackend, PlatformHotkeyBackend};
-
-// Re-export the underlying `global-hotkey` types for advanced callers, mirroring
-// tauri's `global-shortcut` plugin.
-pub use global_hotkey::hotkey::{Code, Modifiers};
+//! The OS grabs themselves live in [`global_hotkey_core`]; this module only
+//! runs what touches application state, always on the GPUI main thread.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use flume::Sender;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
+use global_hotkey::GlobalHotKeyEvent;
+use global_hotkey_core::{GlobalHotkeyBackend, HotKey, HotkeyBackend, HotkeyEvent};
 use gpui::{Action, App, AsyncApp};
 use parking_lot::Mutex;
 
 /// A boxed GPUI action, dispatchable from the bridge task.
 pub type AnyAction = Arc<dyn Action + Send + Sync + 'static>;
 
+/// Build a core [`HotKey`] from a GPUI [`Keystroke`](gpui::Keystroke),
+/// ignoring its `key_char` (only the key name and the modifiers matter for a
+/// system grab).
+pub fn hotkey_from_keystroke(keystroke: &gpui::Keystroke) -> HotKey {
+    let mut modifiers = global_hotkey_core::HotKeyModifiers::new();
+    modifiers.control(keystroke.modifiers.control);
+    modifiers.alt(keystroke.modifiers.alt);
+    modifiers.shift(keystroke.modifiers.shift);
+    modifiers.platform(keystroke.modifiers.platform);
+    HotKey::from_parts(modifiers, keystroke.key.to_string())
+}
+
 /// A per-registration entry kept in the main-thread registry.
 struct Registration {
     /// The `global-hotkey` representation, used for id and unregistration.
     ghk: global_hotkey::hotkey::HotKey,
-    /// The GPUI-native hotkey, surfaced on the event.
+    /// The framework-free hotkey, surfaced on the event.
     public: HotKey,
     /// An action dispatched on `Pressed` (reaches `App::on_action` when unfocused).
     action: Option<AnyAction>,
@@ -135,7 +58,7 @@ enum BridgeMsg {
 /// Because `global-hotkey`'s OS event handler is a process-global `OnceCell`
 /// (see [`GlobalHotKeyEvent::set_event_handler`]), this service is created at
 /// most once per process via [`GlobalHotkeyService::get_or_init`]. All handles
-/// share its manager, registry, and bridge task. The service is intentionally
+/// share its backend, registry, and bridge task. The service is intentionally
 /// resident for the process lifetime: the upstream handler cannot be reset, so a
 /// torn-down service cannot be re-created within the same process (tauri's
 /// `global-shortcut` plugin is likewise process-resident).
@@ -164,25 +87,11 @@ impl GlobalHotkeyService {
     }
 
     fn new(cx: &mut App) -> Self {
-        let supported = cfg!(any(
-            target_os = "windows",
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "dragonfly",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-        ));
-
-        // Determine (manager, available). On Linux we probe X11 connectivity
-        // *before* constructing the manager so a pure-Wayland session (no
-        // XWayland) reports `available == false` instead of blocking later in
-        // `register` (the upstream x11 thread would never reply).
-        let (manager, available) = if supported {
-            create_backend()
-        } else {
-            (None, false)
-        };
+        // The backend probes the platform up front (on Linux: X11
+        // connectivity), so a session without a working backend reports
+        // `available == false` instead of blocking later in `register`.
+        let backend = GlobalHotkeyBackend::new();
+        let available = backend.is_available();
 
         let (bridge_tx, bridge_rx) = flume::unbounded::<BridgeMsg>();
         let registry = Arc::new(Mutex::new(HashMap::new()));
@@ -200,33 +109,24 @@ impl GlobalHotkeyService {
         // Bridge task: runs on the GPUI main thread (the executor polls it
         // there). The returned `Task` handle is intentionally dropped — dropping
         // it does not cancel the spawned future, so the loop runs for the
-        // process lifetime. It owns the manager so OS grabs are released only at
-        // process exit.
+        // process lifetime.
         let app = cx.to_async();
         let registry_bridge = registry.clone();
-        let manager_bridge = manager.clone();
+        let app_bridge = app.clone();
         let _bridge_task = cx.spawn(move |_cx: &mut AsyncApp| {
-            let app = app.clone();
+            let app = app_bridge;
             async move {
                 while let Ok(msg) = bridge_rx.recv() {
                     match msg {
                         BridgeMsg::Event(e) => dispatch_event(&registry_bridge, &app, e),
                         BridgeMsg::Unregister(id) => {
-                            if let Some(m) = &manager_bridge {
-                                let ghk = registry_bridge.lock().remove(&id).map(|r| r.ghk);
-                                if let Some(ghk) = ghk {
-                                    let _ = m.lock().unregister(ghk);
-                                }
-                            } else {
-                                registry_bridge.lock().remove(&id);
-                            }
+                            registry_bridge.lock().remove(&id).map(|r| r.ghk);
                         }
                     }
                 }
             }
         });
 
-        let backend = GlobalHotkeyBackend::new(manager, available);
         Self {
             backend,
             registry,
@@ -235,44 +135,10 @@ impl GlobalHotkeyService {
     }
 }
 
-/// Build the OS backend (manager + availability flag) for a supported platform.
-///
-/// On Linux this probes X11 first; on other platforms `GlobalHotKeyManager::new`
-/// itself reports failure (so a `None` manager with `available == false` is
-/// returned). Unsupported platforms never reach here.
-fn create_backend() -> (Option<Arc<Mutex<backend::Manager>>>, bool) {
-    #[cfg(target_os = "linux")]
-    {
-        if crate::backend::x11_available() {
-            make_manager()
-        } else {
-            (None, false)
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        make_manager()
-    }
-}
-
-/// Try to construct the `global-hotkey` manager; on failure report unavailable.
-fn make_manager() -> (Option<Arc<Mutex<backend::Manager>>>, bool) {
-    match GlobalHotKeyManager::new() {
-        Ok(m) => (
-            Some(Arc::new(Mutex::new(backend::Manager { inner: Some(m) }))),
-            true,
-        ),
-        Err(e) => {
-            log::warn!("global-hotkey manager unavailable: {e}");
-            (None, false)
-        }
-    }
-}
-
 /// A handle to the system global-hotkey service.
 ///
 /// Cheaply cloneable (`Arc`): every handle in the process shares the same
-/// underlying [`GlobalHotkeyService`] (one manager, one registry, one bridge
+/// underlying [`GlobalHotkeyService`] (one backend, one registry, one bridge
 /// task). Create it inside `application().run(|cx| …)` and call its methods
 /// there. Registering a shortcut returns a [`HotkeyRegistration`] whose lifetime
 /// is the registration — drop it to unregister.
@@ -308,7 +174,7 @@ impl GlobalHotkey {
     ///
     /// On Linux this reflects X11 connectivity (a pure Wayland session returns
     /// `false`); on Windows / macOS it reflects whether the manager could be
-    /// created. When `false`, [`on_hotkey`](Self::on_hotkey) / `register`
+    /// created. When `false`, [`GlobalHotkey::on_hotkey`] / `register`
     /// return an error.
     pub fn is_available(&self) -> bool {
         self.service.backend.is_available()
@@ -361,6 +227,8 @@ impl GlobalHotkey {
         }
 
         let ghk = public.to_global_hotkey()?;
+        // The OS grab runs on the main thread (this method runs there); the
+        // bridge task only handles dispatch and unregistration bookkeeping.
         self.service.backend.register_global(ghk)?;
         let id = ghk.id();
         self.service.registry.lock().insert(
@@ -438,15 +306,21 @@ fn dispatch_event(
     app: &AsyncApp,
     e: GlobalHotKeyEvent,
 ) {
+    use global_hotkey_core::HotkeyState;
+
     let (action, public, handler) = {
-        let mut g = registry.lock();
-        match g.get_mut(&e.id) {
-            Some(r) => (r.action.clone(), r.public.clone(), r.handler.take()),
+        let mut registry = registry.lock();
+        match registry.get_mut(&e.id) {
+            Some(registration) => (
+                registration.action.clone(),
+                registration.public.clone(),
+                registration.handler.take(),
+            ),
             None => return,
         }
     };
 
-    let ev = HotkeyEvent {
+    let event = HotkeyEvent {
         hotkey: public,
         state: e.state,
     };
@@ -456,15 +330,19 @@ fn dispatch_event(
             if let Some(action) = action {
                 let _ = app.update(|cx| cx.dispatch_action(&*action));
             }
-            if let Some(mut h) = handler {
-                let _ = app.update(|cx| h(cx, ev));
-                registry.lock().get_mut(&e.id).map(|r| r.handler = Some(h));
+            if let Some(mut handler) = handler {
+                let _ = app.update(|cx| handler(cx, event));
+                if let Some(registration) = registry.lock().get_mut(&e.id) {
+                    registration.handler = Some(handler);
+                }
             }
         }
         HotkeyState::Released => {
-            if let Some(mut h) = handler {
-                let _ = app.update(|cx| h(cx, ev));
-                registry.lock().get_mut(&e.id).map(|r| r.handler = Some(h));
+            if let Some(mut handler) = handler {
+                let _ = app.update(|cx| handler(cx, event));
+                if let Some(registration) = registry.lock().get_mut(&e.id) {
+                    registration.handler = Some(handler);
+                }
             }
         }
     }

@@ -1,4 +1,4 @@
-//! The [`HotkeyEvent`] delivered on the GPUI main thread.
+//! The [`HotkeyEvent`] delivered when the OS reports a grabbed hotkey.
 
 /// The pressed / released state of a [`HotkeyEvent`](crate::HotkeyEvent).
 ///
@@ -7,8 +7,8 @@
 /// `KeyRelease`), and this crate handles both.
 pub use global_hotkey::HotKeyState as HotkeyState;
 
-/// A global hotkey event, delivered on the GPUI main thread after the OS reports
-/// the key combination.
+/// A global hotkey event, delivered after the OS reports the key combination.
+/// Host adapters pump these on their UI thread.
 ///
 /// `hotkey` is the [`HotKey`](crate::HotKey) that triggered (carried so callers
 /// need not look it up), and `state` records whether it was pressed or released.

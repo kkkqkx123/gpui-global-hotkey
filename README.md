@@ -1,54 +1,49 @@
-# gpui-global-hotkey
+# global-hotkey
 
-System-wide **global hotkeys** for [GPUI](https://gpui.rs) applications: keyboard
-shortcuts that fire even when your app is in the background or has no focused
-window. OS key events are bridged back to the GPUI main thread and dispatched
-either as a GPUI [`Action`] or through a plain callback.
+System-wide **global hotkeys** for applications, split into a framework-free
+core and thin host adapters: keyboard shortcuts that fire even when your app
+is in the background or has no focused window.
 
-This crate is an **independent repository** (like `gpui-autostart` /
-`gpui-tray`), mounted into [`gpui-kit`](https://github.com/kkkqkx123/gpui-kit)
-through a git submodule at `crates/global-hotkey`. It is *not* a member of the
-`gpui-kit` workspace.
+- `global-hotkey-core`: no UI framework dependency. It owns the hotkey model
+  (`HotKey` parsing, formatting and conversion) and the OS-level registration
+  through the cross-platform `global-hotkey` crate (Windows / macOS /
+  Linux(X11) support plus a no-op fallback).
+- `global-hotkey-host-gpui`: the GPUI adapter. OS key events are bridged back
+  to the GPUI main thread and dispatched either as a GPUI [`Action`] or
+  through a plain callback, so background shortcuts behave like the
+  application menu and keybinding paths already in GPUI.
+- When the platform cannot provide hotkeys, `is_available()` is `false` and
+  every registration call returns an error instead of hanging, so your app
+  still starts.
 
 ## How it works
 
 ```
   GPUI main thread                         OS callback thread (non-GPUI)
-  ─────────────────                         ───────────────────────────
+  ─────────────────                         ──────────────────────────
   GlobalHotkey::new(cx)
-    • create manager (global-hotkey)
+    • backend (global-hotkey-core)
     • flume channel + bridge task            Windows  WM_HOTKEY
     • registry id → Registration            macOS    Carbon event
-  register / on_hotkey / unregister         Linux    x11rb XGrabKey
+  register / on_hotkey / unregister          Linux    x11rb XGrabKey
   dispatch via cx.spawn + AsyncApp::update
     → App::dispatch_action / callback
 ```
 
 The native platform threads only ever `send` events; all GPUI state access
-(`dispatch_action`, callbacks) happens on the main thread via a `flume` bridge,
-exactly like `gpui-tray`. The OS grabs are performed by the cross-platform
-[`global-hotkey`](https://github.com/tauri-apps/global-hotkey) crate, so this
-crate ships Windows / macOS / Linux(X11) support out of the box (plus a no-op
-fallback: when the platform cannot provide hotkeys, `is_available()` is `false`
-and every registration call returns an error instead of hanging, so your app
-still starts).
-
-## GPUI flavors
-
-Select exactly one flavor (disable default features to pick another):
-
-| feature     | GPUI source                       |
-| ----------- | --------------------------------- |
-| `gpui-kit`  | `gpui-pre` (GPUI Kit) — default |
-| `gpui`      | upstream Zed GPUI (git rev)       |
-| `gpui-ce`   | GPUI Community Edition 0.3.0      |
-
-The selected flavor must match the GPUI your host app builds against.
+(`dispatch_action`, callbacks) happens on the main thread via a `flume`
+bridge, exactly like `tray-host-gpui`.
 
 ## Usage
 
+```toml
+[dependencies]
+gpui-kit = "0.8"
+global-hotkey-host-gpui = { version = "0.1", default-features = false, features = ["gpui-kit"] }
+```
+
 ```rust,ignore
-use gpui_global_hotkey::{GlobalHotkey, HotKey};
+use global_hotkey_host_gpui::{GlobalHotkey, HotKey};
 use gpui_kit::*;
 
 actions!(demo, [ShowWindow, Quit]);
@@ -63,15 +58,36 @@ fn main() {
 
         // Callback form, aware of Pressed / Released.
         let _r2 = hk.on_hotkey_with(HotKey::from_str("ctrl+alt+q").unwrap(), |cx, ev| {
-            if ev.state == gpui_global_hotkey::HotkeyState::Pressed { cx.quit(); }
+            if ev.state == global_hotkey_host_gpui::HotkeyState::Pressed { cx.quit(); }
         });
     });
 }
 ```
 
-`HotKey` parses accelerators (`"ctrl+shift+space"`, `"cmdorctrl+g"`), converts
-from a GPUI `Keystroke`, and renders via `Display`. The `hotkey!` macro builds
-one from flags: `hotkey!(control | alt => "g")`.
+`HotKey` parses accelerators (`"ctrl+shift+space"`, `"cmdorctrl+g"`),
+converts from a GPUI `Keystroke` (via `hotkey_from_keystroke`), and renders
+via `Display`. The `hotkey!` macro builds one from flags:
+`hotkey!(control | alt => "g")`.
+
+Framework-free programs use `global-hotkey-core` directly: build the backend
+with [`GlobalHotkeyBackend::new`](https://docs.rs/global-hotkey-core), register
+`HotKey`s, and read OS events out of their own pump.
+
+## GPUI flavors (host crate only)
+
+Select exactly one flavor, and select the one the application itself builds
+against — the host takes that flavor's `gpui::App` and dispatches that
+flavor's `Action`. `global-hotkey-core` has no flavor: it depends on no UI
+framework at all.
+
+| Feature     | GPUI it binds to                 |
+| ----------- | -------------------------------- |
+| `gpui-kit`  | GPUI Kit's snapshot (`gpui-pre`) — default |
+| `gpui-fast` | GPUI Fast (`gpui-fast`)          |
+
+```toml
+global-hotkey-host-gpui = { version = "0.1", default-features = false, features = ["gpui-fast"] }
+```
 
 ## Platform notes
 
@@ -82,9 +98,26 @@ one from flags: `hotkey!(control | alt => "g")`.
 - **macOS**: Carbon `RegisterEventHotKey` — no Accessibility permission needed.
 - **Windows**: `RegisterHotKey` on the main thread's message loop.
 - Every `GlobalHotkey` handle in a process shares **one** process-wide service
-  (manager + registry + bridge task). The service is created on the first `new`
+  (backend + registry + bridge task). The service is created on the first `new`
   call and is resident for the process lifetime, because the underlying event
   handler is a process-global `OnceCell` that cannot be reset.
+
+## Examples
+
+`hotkey_demo` registers a system-wide shortcut (`Ctrl+Alt+G`) that shows the
+window from the background:
+
+```bash
+cargo run -p hotkey-gpui-examples --bin hotkey_demo
+```
+
+`hotkey_probe` is a windowless verification probe (register / unregister /
+conflict / availability) with exit codes for scripted checks:
+
+```bash
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --probe
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --register
+```
 
 ## License
 

@@ -126,12 +126,29 @@ fn run_mode(
 
     match mode {
         "probe" => {
+            // Session shape first: on a pure-Wayland session (no XWayland) the
+            // asserted outcome below is available == false *and* a failing,
+            // non-hanging registration.
+            println!(
+                "probe session: XDG_SESSION_TYPE={:?} WAYLAND_DISPLAY={:?}",
+                std::env::var("XDG_SESSION_TYPE").ok(),
+                std::env::var("WAYLAND_DISPLAY").ok(),
+            );
             let available = hk.is_available();
             println!("global hotkey available: {available} (platform probe mode)");
             if available {
                 0
             } else {
-                1
+                match hk.register(hotkey) {
+                    Ok(_reg) => {
+                        eprintln!("registration unexpectedly succeeded while unavailable");
+                        1
+                    }
+                    Err(error) => {
+                        println!("unavailable registration failed as expected: {error}");
+                        0
+                    }
+                }
             }
         }
         "register" => {

@@ -104,6 +104,19 @@ global-hotkey-host-gpui = { version = "0.1", default-features = false, features 
 - The cross-platform alias (`cmdorctrl` and siblings) lands on the platform
   modifier on macOS and on control elsewhere. Explicit `meta`/`cmd`/`super`
   always means the platform modifier.
+- Availability is reconciled without resident listeners: after an unavailable
+  start (no XWayland yet, or a manager creation failure) the backend re-probes
+  lazily on availability queries and registration attempts, rebuilds the OS
+  manager when the display service came back, and the bridge loop re-grabs the
+  hotkeys it still tracks.
+- Registration failures carry conflict attribution: the system-reported details
+  (the Windows error code, the macOS status) plus an occupancy hint. A settings
+  page can pre-check conflicts with `is_registered` / `len` and attribute the
+  error without a new error type.
+- Native Wayland shortcuts (desktop-portal global shortcuts, the KDE
+  global-shortcuts bus, compositor extensions) require replacing the backend
+  and are deliberately deferred to a separate project; this crate stays on the
+  upstream X11 grab route.
 - Thread affinity: create the backend and register/unregister on the same thread
   (normally the GPUI main thread). Off-thread use returns an error instead of
   touching native handles. Dropping a registration on the creating thread

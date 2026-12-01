@@ -5,12 +5,13 @@
 //! runs what touches application state, always on the GPUI main thread.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
 
 use anyhow::Result;
 use flume::Sender;
-use global_hotkey::GlobalHotKeyEvent;
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use global_hotkey_core::{GlobalHotkeyBackend, HotKey, HotkeyBackend, HotkeyEvent};
 use gpui::{Action, App, AsyncApp};
 use parking_lot::Mutex;
@@ -54,6 +55,9 @@ enum BridgeMsg {
     Event(GlobalHotKeyEvent),
     /// Unregister the hotkey with this id (the OS call runs on the main thread).
     Unregister(u32),
+    /// Re-probe backend availability; on a flip to available, re-grab every
+    /// still-tracked hotkey (the display service came back after startup).
+    Recheck,
 }
 
 /// The process-wide service backing every [`GlobalHotkey`] handle.
@@ -74,6 +78,9 @@ struct GlobalHotkeyService {
     /// The sender side of the bridge channel; used when a registration is
     /// dropped off the creating thread.
     bridge_tx: Sender<BridgeMsg>,
+    /// Throttles lazy availability reconciliation: one outstanding
+    /// [`BridgeMsg::Recheck`] at a time. Shared with the bridge task.
+    recheck_pending: Arc<AtomicBool>,
     /// Thread that created the backend; every OS call must run here.
     owner: ThreadId,
 }
@@ -104,12 +111,21 @@ impl GlobalHotkeyService {
         // Install the OS event handler exactly once. `OnceLock` guarantees this
         // closure is created only on the first `new` call; the upstream
         // `OnceCell` would silently ignore any later attempt anyway.
+        let event_tx = bridge_tx.clone();
+        let forward: Arc<dyn Fn(u32, HotKeyState) + Send + Sync> =
+            Arc::new(move |id, state: HotKeyState| {
+                let _ = event_tx.send(BridgeMsg::Event(GlobalHotKeyEvent { id, state }));
+            });
         if available {
-            let event_tx = bridge_tx.clone();
+            let handler = forward.clone();
             GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-                let _ = event_tx.send(BridgeMsg::Event(e));
+                handler(e.id, e.state);
             }));
         }
+        // The Wayland-portal path delivers through the backend's own handler
+        // (its listener threads run outside the upstream event pump); upstream
+        // X11/Windows/macOS events ignore it. Harmless when unused.
+        backend.set_event_handler(forward);
 
         // Bridge task runs on the GPUI main thread. The returned `Task` handle
         // is intentionally dropped — dropping it does not cancel the spawned
@@ -118,6 +134,8 @@ impl GlobalHotkeyService {
         let app = cx.to_async();
         let registry_bridge = registry.clone();
         let backend_bridge = backend.clone();
+        let recheck_pending_bridge = Arc::new(AtomicBool::new(false));
+        let recheck_pending_task = Arc::clone(&recheck_pending_bridge);
         let app_bridge = app.clone();
         let _bridge_task = cx.spawn(move |_cx: &mut AsyncApp| {
             let app = app_bridge;
@@ -130,6 +148,22 @@ impl GlobalHotkeyService {
                                 let _ = backend_bridge.unregister_global(entry.ghk);
                             }
                         }
+                        BridgeMsg::Recheck => {
+                            recheck_pending_task.store(false, Ordering::SeqCst);
+                            if backend_bridge.recheck() {
+                                // The OS manager was rebuilt, so every tracked
+                                // grab is gone from it; reconcile by re-issuing
+                                // them. A grab another app took meanwhile keeps
+                                // its entry — only its events stop.
+                                let grabs: Vec<global_hotkey::hotkey::HotKey> = {
+                                    let registry = registry_bridge.lock();
+                                    registry.values().map(|r| r.ghk).collect()
+                                };
+                                for ghk in grabs {
+                                    let _ = backend_bridge.register_global(ghk);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -139,6 +173,7 @@ impl GlobalHotkeyService {
             backend,
             registry,
             bridge_tx,
+            recheck_pending: recheck_pending_bridge,
             owner: thread::current().id(),
         }
     }
@@ -190,8 +225,17 @@ impl GlobalHotkey {
     /// `false`); on Windows / macOS it reflects whether the manager could be
     /// created. When `false`, [`GlobalHotkey::on_hotkey`] / `register`
     /// return an error.
+    ///
+    /// A `false` here may be stale: the session can gain a display after
+    /// startup. Each query schedules at most one reconciliation recheck on the
+    /// bridge loop (no resident listener thread), so later queries observe the
+    /// flip and surviving hotkeys get re-grabbed.
     pub fn is_available(&self) -> bool {
-        self.service.backend.is_available()
+        let available = self.service.backend.is_available();
+        if !available && !self.service.recheck_pending.swap(true, Ordering::SeqCst) {
+            let _ = self.service.bridge_tx.send(BridgeMsg::Recheck);
+        }
+        available
     }
 
     /// Whether the given hotkey is already registered in this process.
@@ -245,6 +289,12 @@ impl GlobalHotkey {
         action: Option<AnyAction>,
         handler: Option<Box<dyn FnMut(&mut App, HotkeyEvent) + Send + 'static>>,
     ) -> Result<HotkeyRegistration> {
+        // One reconciliation attempt before failing: the session may have
+        // gained a display since the service was created (the probe/registration
+        // time window). Runs on the creating thread — this method runs there.
+        if !self.service.backend.is_available() {
+            self.service.backend.recheck();
+        }
         // Fast-fail before doing any work: if the backend cannot register (e.g.
         // a Wayland session with no X11), report it as an error rather than
         // letting the underlying `register` block on a dead thread.

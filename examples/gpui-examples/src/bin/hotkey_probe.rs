@@ -126,18 +126,30 @@ fn run_mode(
 
     match mode {
         "probe" => {
-            // Session shape first: on a pure-Wayland session (no XWayland) the
-            // asserted outcome below is available == false *and* a failing,
-            // non-hanging registration.
+            // Session shape first: without X11 the backend falls back to the
+            // portal route, so available can mean either grab path. Prove the
+            // reported path with a register round trip instead of trusting
+            // the flag alone.
             println!(
-                "probe session: XDG_SESSION_TYPE={:?} WAYLAND_DISPLAY={:?}",
+                "probe session: XDG_SESSION_TYPE={:?} WAYLAND_DISPLAY={:?} DISPLAY={:?}",
                 std::env::var("XDG_SESSION_TYPE").ok(),
                 std::env::var("WAYLAND_DISPLAY").ok(),
+                std::env::var("DISPLAY").ok(),
             );
             let available = hk.is_available();
             println!("global hotkey available: {available} (platform probe mode)");
             if available {
-                0
+                match hk.register(hotkey) {
+                    Ok(reg) => {
+                        reg.unregister();
+                        println!("probe register round trip ok");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("registration failed while available: {error}");
+                        1
+                    }
+                }
             } else {
                 match hk.register(hotkey) {
                     Ok(_reg) => {

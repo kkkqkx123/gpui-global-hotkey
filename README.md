@@ -91,12 +91,13 @@ global-hotkey-host-gpui = { version = "0.1", default-features = false, features 
 
 ## Platform notes
 
-- **Linux**: X11 only. A Wayland session without XWayland is detected up front
-  via an X11 connectivity probe, so `is_available() == false` and registration
-  fails with an error (it never blocks on a dead backend thread). The probe is a
-  best-effort fast path: the server can still disappear before registration, in
-  which case registration reports the failure. X11 delivers **both** `Pressed`
-  and `Released`.
+- **Linux**: X11 first, Wayland portal fallback. The backend probes X11
+  connectivity up front; without XWayland it falls back to the XDG desktop
+  portal GlobalShortcuts interface. Portal registration opens a session
+  lazily and binds the whole set at once, which may show a system
+  confirmation dialog, and only supports triggers the shortcuts spec can
+  express. X11 delivers **both** `Pressed` and `Released`; its grabs persist
+  across sleep and lock while the X server lives.
 - **macOS**: Carbon `RegisterEventHotKey` — no Accessibility permission needed.
   The platform modifier displays as `Cmd`.
 - **Windows**: `RegisterHotKey` on the main thread's message loop. The platform
@@ -113,10 +114,10 @@ global-hotkey-host-gpui = { version = "0.1", default-features = false, features 
   (the Windows error code, the macOS status) plus an occupancy hint. A settings
   page can pre-check conflicts with `is_registered` / `len` and attribute the
   error without a new error type.
-- Native Wayland shortcuts (desktop-portal global shortcuts, the KDE
-  global-shortcuts bus, compositor extensions) require replacing the backend
-  and are deliberately deferred to a separate project; this crate stays on the
-  upstream X11 grab route.
+- Native Wayland details live in
+  `docs/plan/global-hotkey-wayland-native-shortcuts.md`: the portal route
+  above is the supported fallback; the KDE global-accel bus and
+  per-compositor extensions remain future work.
 - Thread affinity: create the backend and register/unregister on the same thread
   (normally the GPUI main thread). Off-thread use returns an error instead of
   touching native handles. Dropping a registration on the creating thread

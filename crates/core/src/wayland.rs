@@ -15,7 +15,7 @@ use anyhow::{anyhow, Context, Result};
 use global_hotkey::HotKeyState;
 use zbus::blocking::MessageIterator;
 use zbus::MatchRule;
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use crate::wayland_trigger::trigger_from_hotkey;
 
@@ -115,7 +115,7 @@ impl PortalManager {
 
 struct Session {
     conn: zbus::blocking::Connection,
-    handle: ObjectPath,
+    handle: OwnedObjectPath,
 }
 
 impl Drop for Session {
@@ -134,9 +134,7 @@ impl Drop for Session {
     }
 }
 
-fn portal_proxy(
-    conn: &zbus::blocking::Connection,
-) -> Result<zbus::blocking::Proxy<'_, zbus::blocking::Connection>> {
+fn portal_proxy(conn: &zbus::blocking::Connection) -> Result<zbus::blocking::Proxy<'_>> {
     zbus::blocking::Proxy::new(conn, PORTAL_DEST, PORTAL_PATH, PORTAL_IFACE)
         .context("portal proxy")
 }
@@ -163,11 +161,11 @@ fn watch_request(
         .ok_or_else(|| anyhow!("connection has no unique name"))?
         .trim_start_matches(':')
         .replace('.', "_");
-    let path = ObjectPath::try_from(format!(
+    let path = OwnedObjectPath::try_from(format!(
         "/org/freedesktop/portal/desktop/request/{sender}/{token}"
     ))?;
     let rule = MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)?
+        .msg_type(zbus::message::Type::Signal)
         .sender(PORTAL_DEST)?
         .path(path)?
         .interface(REQUEST_IFACE)?
@@ -194,7 +192,7 @@ fn wait_response(stream: MessageIterator, timeout: Duration) -> Result<(u32, Has
 }
 
 /// CreateSession → wait for `Request::Response` → session handle.
-fn create_session(conn: &zbus::blocking::Connection) -> Result<ObjectPath> {
+fn create_session(conn: &zbus::blocking::Connection) -> Result<OwnedObjectPath> {
     let token = format!("gpui_kit_{}", std::process::id());
     let stream = watch_request(conn, &token)?;
 
@@ -212,15 +210,15 @@ fn create_session(conn: &zbus::blocking::Connection) -> Result<ObjectPath> {
     }
     let handle = results
         .get("session_handle")
-        .and_then(|v| v.str().map(|s| s.to_owned()))
+        .and_then(|v| <&str>::try_from(v).ok().map(|s| s.to_owned()))
         .ok_or_else(|| anyhow!("portal returned no session_handle"))?;
-    Ok(ObjectPath::try_from(handle)?)
+    Ok(OwnedObjectPath::try_from(handle)?)
 }
 
 /// BindShortcuts: one shot per session — everything in the ledger at once.
 fn bind_shortcuts(
     conn: &zbus::blocking::Connection,
-    session_handle: &ObjectPath,
+    session_handle: &OwnedObjectPath,
     bound: &HashMap<u32, String>,
 ) -> Result<()> {
     let token = format!("gpui_kit_bind_{}", std::process::id());
@@ -255,14 +253,21 @@ fn bind_shortcuts(
 /// connection is dropped (the match-rule iterators end with it).
 fn spawn_listeners(conn: &zbus::blocking::Connection, handler: PortalEventHandler) {
     for (member, state) in [("Activated", HotKeyState::Pressed), ("Deactivated", HotKeyState::Released)] {
-        let rule = MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)?
-            .sender(PORTAL_DEST)?
-            .path(PORTAL_PATH)?
-            .interface(PORTAL_IFACE)?
-            .member(member)?
-            .build();
-        let mut stream = MessageIterator::for_match_rule(rule, conn, Some(8))?;
+        let rule = match MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(PORTAL_DEST)
+            .and_then(|b| b.path(PORTAL_PATH))
+            .and_then(|b| b.interface(PORTAL_IFACE))
+            .and_then(|b| b.member(member)) {
+            Ok(rule) => rule.build(),
+            Err(error) => {
+                log::warn!("portal listener rule failed: {error}");
+                continue;
+            }
+        };
+        let Ok(stream) = MessageIterator::for_match_rule(rule, conn, Some(8)) else {
+            continue;
+        };
         let handler = handler.clone();
         std::thread::Builder::new()
             .name(format!("gpui-kit-portal-{member}"))
@@ -270,8 +275,12 @@ fn spawn_listeners(conn: &zbus::blocking::Connection, handler: PortalEventHandle
                 for message in stream {
                     let Ok(message) = message else { break };
                     // (session_handle o, shortcut_id s, timestamp t, options a{sv})
-                    let Ok((_, shortcut_id, _, _)) =
-                        message.body().deserialize::<(ObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                    let Ok((_, shortcut_id, _, _)) = message.body().deserialize::<(
+                        OwnedObjectPath,
+                        String,
+                        u64,
+                        HashMap<String, OwnedValue>,
+                    )>()
                     else {
                         break;
                     };

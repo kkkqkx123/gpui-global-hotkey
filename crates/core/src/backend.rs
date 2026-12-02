@@ -11,6 +11,8 @@ use global_hotkey::GlobalHotKeyManager;
 use parking_lot::Mutex;
 
 use crate::hotkey::HotKey;
+#[cfg(target_os = "linux")]
+use crate::wayland;
 
 /// Probe whether an X11 server is reachable (a pure-Wayland session has none).
 ///

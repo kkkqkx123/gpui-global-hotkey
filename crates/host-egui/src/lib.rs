@@ -1,0 +1,30 @@
+//! egui host adapter for the framework-free global-hotkey core.
+//!
+//! System-wide **global hotkeys**: shortcuts that fire even when the app is in
+//! the background or has no focused window. OS key events are bridged back to
+//! the egui UI thread and delivered through plain callbacks.
+//!
+//! The architecture mirrors `tray-host-egui`: the framework-free
+//! [`global_hotkey_core`] crate owns the hotkey model and the OS-level
+//! registration, and a `flume` channel carries events across the thread
+//! boundary to [`GlobalHotkey::pump`], which the application calls once per
+//! egui update. The native platform threads only ever send events; all
+//! application callbacks run on the UI thread inside `pump`.
+//!
+//! ## Process-wide singleton
+//!
+//! The OS-level event handler in `global-hotkey`
+//! (`GlobalHotKeyEvent::set_event_handler`) is a process-global `OnceCell`:
+//! it can be installed exactly once per process, and a second installation is
+//! silently ignored. This crate backs every [`GlobalHotkey`] handle with a
+//! single process-wide service (created on the first `new` call and shared by
+//! all handles). The service is accordingly resident for the lifetime of the
+//! process.
+
+mod service;
+
+pub use global_hotkey_core::{
+    Code, GlobalHotkeyBackend, HotKey, HotKeyModifiers, HotkeyBackend, HotkeyEvent, HotkeyState,
+    Modifiers, PlatformHotkeyBackend,
+};
+pub use service::{hotkey_from_egui, GlobalHotkey, HotkeyRegistration};

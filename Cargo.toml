@@ -13,6 +13,8 @@ license = "Apache-2.0"
 global-hotkey-core = { path = "crates/core", version = "0.1.0" }
 global-hotkey-host-gpui = { path = "crates/host-gpui", version = "0.1.0" }
 global-hotkey-host-egui = { path = "crates/host-egui", version = "0.1.0" }
+global-hotkey-host-cpui = { path = "crates/host-cpui", version = "0.1.0" }
+cpui = "0.1.2"
 anyhow = "1"
 log = "0.4"
 flume = "0.11"

@@ -21,7 +21,11 @@ pub type AnyAction = Arc<dyn Action + Send + Sync + 'static>;
 
 /// Build a core [`HotKey`] from a GPUI [`Keystroke`](gpui::Keystroke),
 /// ignoring its `key_char` (only the key name and the modifiers matter for a
-/// system grab).
+/// system grab). Keys the keystroke type cannot name, and Super-based grabs on
+/// platforms without a dedicated Super modifier, are built with
+/// `HotKey::from_str` directly instead of this helper. Validity against the OS
+/// grab table is checked at registration time, so unsupported keys surface as a
+/// registration error rather than a conversion failure.
 pub fn hotkey_from_keystroke(keystroke: &gpui::Keystroke) -> HotKey {
     let mut modifiers = global_hotkey_core::HotKeyModifiers::new();
     modifiers.control(keystroke.modifiers.control);
@@ -47,9 +51,9 @@ struct Registration {
 
 /// Messages delivered to the bridge task on the GPUI main thread.
 ///
-/// A single channel carries both OS events and control requests, so the bridge
-/// loop needs no `flume::select!` (which would require flume's opt-in `select`
-/// feature).
+/// A single channel carries OS events and control requests: event delivery,
+/// off-thread unregistration, and availability rechecks. The bridge loop needs
+/// no `flume::select!` (which would require flume's opt-in `select` feature).
 enum BridgeMsg {
     /// An OS hotkey event to dispatch.
     Event(GlobalHotKeyEvent),
@@ -227,9 +231,9 @@ impl GlobalHotkey {
     /// return an error.
     ///
     /// A `false` here may be stale: the session can gain a display after
-    /// startup. Each query schedules at most one reconciliation recheck on the
-    /// bridge loop (no resident listener thread), so later queries observe the
-    /// flip and surviving hotkeys get re-grabbed.
+    /// startup. Querying schedules at most one pending recheck while unavailable
+    /// (no resident listener thread), so later queries observe the flip and
+    /// surviving hotkeys get re-grabbed.
     pub fn is_available(&self) -> bool {
         let available = self.service.backend.is_available();
         if !available && !self.service.recheck_pending.swap(true, Ordering::SeqCst) {

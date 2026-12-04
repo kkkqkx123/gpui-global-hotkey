@@ -21,7 +21,22 @@
 //! design would suffer, this crate backs *every* [`GlobalHotkey`] handle with
 //! a single process-wide [`GlobalHotkeyService`] (created on the first `new`
 //! call and shared by all handles). The service is accordingly resident for
-//! the lifetime of the process.
+//! the lifetime of the process. Dropping a handle never tears the service down;
+//! dropping a registration handle unregisters that hotkey, synchronously on the
+//! creating thread and via the bridge channel otherwise.
+//!
+//! A single channel carries OS events and control requests: event delivery,
+//! off-thread unregistration, and availability rechecks. Availability is
+//! reconciled lazily without a resident listener. Querying availability schedules
+//! at most one recheck while unavailable, and registering probes once
+//! synchronously before failing, so a session that gains a display after startup
+//! re-grabs still-tracked hotkeys.
+//!
+//! Keys the GPUI keystroke type cannot name, and Super-based grabs on platforms
+//! without a dedicated Super modifier, are built with `HotKey::from_str`
+//! directly instead of the keystroke helper. Validity against the OS grab table
+//! is checked at registration time, so unsupported keys surface as a
+//! registration error rather than a conversion failure.
 //!
 //! ## GPUI flavors
 //!

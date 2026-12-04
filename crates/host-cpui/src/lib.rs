@@ -22,7 +22,26 @@
 //! silently ignored. This crate backs every [`GlobalHotkey`] handle with a
 //! single process-wide service (created on the first `new` call and shared by
 //! all handles). The service is accordingly resident for the lifetime of the
-//! process.
+//! process. Dropping a handle never tears the service down; dropping a
+//! registration handle unregisters that hotkey, synchronously on the creating
+//! thread and via the bridge channel otherwise.
+//!
+//! A single channel carries OS events and control requests: event delivery,
+//! off-thread unregistration, and availability rechecks. Availability is
+//! reconciled lazily without a resident listener. Querying availability schedules
+//! at most one recheck while unavailable, and registering probes once
+//! synchronously before failing; the re-grab of still-tracked hotkeys runs on
+//! the next [`GlobalHotkey::pump`]. Call `pump` once per CPUI frame at the top
+//! of `App::ui`.
+//!
+//! A stored waker wakes the event loop between frames. Every `pump` refreshes
+//! it, so with several windows the most recently pumping window wins; that is
+//! the window the next idle event wakes.
+//!
+//! Keys CPUI cannot name, and Super-based grabs off Apple platforms, are built
+//! with `HotKey::from_str` directly instead of the shortcut helper. Validity
+//! against the OS grab table is checked at registration time, so unsupported
+//! keys surface as a registration error rather than a conversion failure.
 
 mod service;
 

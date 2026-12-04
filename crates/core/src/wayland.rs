@@ -177,15 +177,14 @@ fn watch_request(
 /// Wait for the `Response` of a portal request on a helper thread so the
 /// caller can enforce a timeout instead of hanging the main thread while a
 /// user reads a confirmation dialog.
-fn wait_response(stream: MessageIterator, timeout: Duration) -> Result<(u32, HashMap<String, OwnedValue>)> {
+fn wait_response(mut stream: MessageIterator, timeout: Duration) -> Result<(u32, HashMap<String, OwnedValue>)> {
     let (tx, rx) = mpsc::channel::<anyhow::Result<(u32, HashMap<String, OwnedValue>)>>();
     std::thread::spawn(move || {
-        for message in stream {
+        if let Some(message) = stream.next() {
             let reply = message
                 .and_then(|m| m.body().deserialize::<(u32, HashMap<String, OwnedValue>)>())
                 .map_err(anyhow::Error::from);
             let _ = tx.send(reply);
-            break;
         }
     });
     rx.recv_timeout(timeout).map_err(|_| anyhow!("portal request timed out after {timeout:?}"))?

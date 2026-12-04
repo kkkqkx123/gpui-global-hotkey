@@ -36,7 +36,9 @@ pub fn hotkey_from_cpui(shortcut: Shortcut) -> HotKey {
     HotKey::from_parts(modifiers, cpui_key_name(shortcut.key))
 }
 
-/// The key name a [`Shortcut`] contributes to a system grab.
+/// The key name a [`Shortcut`] contributes to a system grab. The fallback name
+/// never matches a grabbable key, so future keys still reach the registration
+/// error path instead of grabbing an unintended key.
 fn cpui_key_name(key: KeyCode) -> String {
     match key {
         KeyCode::Char(c) => c.to_string(),
@@ -91,7 +93,8 @@ struct Registration {
 
 /// Messages delivered to the main thread through [`GlobalHotkey::pump`].
 ///
-/// A single channel carries both OS events and control requests.
+/// A single channel carries OS events and control requests: event delivery,
+/// off-thread unregistration, and availability rechecks.
 enum BridgeMsg {
     /// An OS hotkey event to dispatch.
     Event(GlobalHotKeyEvent),
@@ -225,6 +228,7 @@ impl GlobalHotkey {
     /// Drain pending OS events and control requests on the calling thread and
     /// run their actions and callbacks with `ui`. Call once per CPUI frame at
     /// the top of `App::ui`; returns the number of hotkey events dispatched.
+    /// The stored waker is refreshed from `ui` on every call.
     pub fn pump(&self, ui: &mut Ui) -> usize {
         self.service.set_waker(ui.waker());
         let mut dispatched = 0;
@@ -264,9 +268,10 @@ impl GlobalHotkey {
     /// On Linux this reflects X11 connectivity; on Windows/macOS it reflects
     /// whether the manager could be created. When `false`, registration
     /// returns an error. A `false` here may be stale: the session can gain a
-    /// display after startup. Each query schedules at most one reconciliation
-    /// recheck, so later queries observe the flip and surviving hotkeys get
-    /// re-grabbed on the next [`GlobalHotkey::pump`].
+    /// display after startup. Querying schedules at most one pending recheck
+    /// while unavailable (no resident listener thread), so later queries observe
+    /// the flip and surviving hotkeys get re-grabbed on the next
+    /// [`GlobalHotkey::pump`].
     pub fn is_available(&self) -> bool {
         let available = self.service.backend.is_available();
         if !available && !self.service.recheck_pending.swap(true, Ordering::SeqCst) {
@@ -334,9 +339,13 @@ impl GlobalHotkey {
         action: Option<ActionTrigger>,
         handler: Option<HotkeyCallback>,
     ) -> Result<HotkeyRegistration> {
+        // The session may have gained a display since the service was created,
+        // so probe once synchronously before failing.
         if !self.service.backend.is_available() {
             self.service.backend.recheck();
         }
+        // Report an unavailable backend as an error rather than letting the
+        // underlying registration block on a dead thread.
         if !self.service.backend.is_available() {
             anyhow::bail!(
                 "global-hotkey backend unavailable on this platform/session \

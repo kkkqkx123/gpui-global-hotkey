@@ -11,12 +11,11 @@ use parking_lot::Mutex;
 
 /// Build a core [`HotKey`] from an egui key plus its modifiers.
 ///
-/// The key name comes from [`egui::Key::name`]; validity against the OS grab
-/// table is checked later at registration time, so unsupported keys surface
-/// as a registration error rather than a conversion failure. The platform
-/// modifier maps the macOS Command key; egui modifiers expose no separate
-/// Super flag on other platforms, so a Super-based grab there is built with
-/// [`HotKey::from_str`] directly instead of this helper.
+/// The key name comes from [`egui::Key::name`]; keys egui cannot name, and
+/// Super-based grabs without a dedicated Super modifier, are built with
+/// [`HotKey::from_str`] directly instead of this helper. Validity against the OS
+/// grab table is checked at registration time, so unsupported keys surface
+/// as a registration error rather than a conversion failure.
 pub fn hotkey_from_egui(modifiers: egui::Modifiers, key: egui::Key) -> HotKey {
     let mut core_modifiers = global_hotkey_core::HotKeyModifiers::new();
     core_modifiers.control(modifiers.ctrl);
@@ -40,7 +39,8 @@ struct Registration {
 
 /// Messages delivered to the UI thread through [`GlobalHotkey::pump`].
 ///
-/// A single channel carries both OS events and control requests.
+/// A single channel carries OS events and control requests: event delivery,
+/// off-thread unregistration, and availability rechecks.
 enum BridgeMsg {
     /// An OS hotkey event to dispatch.
     Event(GlobalHotKeyEvent),
@@ -155,7 +155,8 @@ impl GlobalHotkey {
     /// startup: if the OS cannot provide global hotkeys, the handle is still
     /// returned with [`GlobalHotkey::is_available`] reporting `false`, and
     /// every registration call returns an error instead of hanging. The
-    /// supplied context wakes the UI when OS events arrive between frames.
+    /// supplied context wakes the UI when OS events arrive between frames; with
+    /// several windows the most recently created handle wins.
     pub fn new(ctx: &egui::Context) -> Result<Self> {
         let service = GlobalHotkeyService::get_or_init();
         service.set_repaint(ctx);
@@ -203,9 +204,10 @@ impl GlobalHotkey {
     /// On Linux this reflects X11 connectivity; on Windows/macOS it reflects
     /// whether the manager could be created. When `false`, registration
     /// returns an error. A `false` here may be stale: the session can gain a
-    /// display after startup. Each query schedules at most one reconciliation
-    /// recheck, so later queries observe the flip and surviving hotkeys get
-    /// re-grabbed on the next [`GlobalHotkey::pump`].
+    /// display after startup. Querying schedules at most one pending recheck
+    /// while unavailable (no resident listener thread), so later queries observe
+    /// the flip and surviving hotkeys get re-grabbed on the next
+    /// [`GlobalHotkey::pump`]..
     pub fn is_available(&self) -> bool {
         let available = self.service.backend.is_available();
         if !available && !self.service.recheck_pending.swap(true, Ordering::SeqCst) {
@@ -251,9 +253,13 @@ impl GlobalHotkey {
         public: HotKey,
         handler: Option<Box<dyn FnMut(HotkeyEvent) + Send + 'static>>,
     ) -> Result<HotkeyRegistration> {
+        // The session may have gained a display since the service was created,
+        // so probe once synchronously before failing.
         if !self.service.backend.is_available() {
             self.service.backend.recheck();
         }
+        // Report an unavailable backend as an error rather than letting the
+        // underlying registration block on a dead thread.
         if !self.service.backend.is_available() {
             anyhow::bail!(
                 "global-hotkey backend unavailable on this platform/session \

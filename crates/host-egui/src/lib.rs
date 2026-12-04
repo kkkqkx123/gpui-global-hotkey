@@ -19,7 +19,26 @@
 //! silently ignored. This crate backs every [`GlobalHotkey`] handle with a
 //! single process-wide service (created on the first `new` call and shared by
 //! all handles). The service is accordingly resident for the lifetime of the
-//! process.
+//! process. Dropping a handle never tears the service down; dropping a
+//! registration handle unregisters that hotkey, synchronously on the creating
+//! thread and via the bridge channel otherwise.
+//!
+//! A single channel carries OS events and control requests: event delivery,
+//! off-thread unregistration, and availability rechecks. Availability is
+//! reconciled lazily without a resident listener. Querying availability schedules
+//! at most one recheck while unavailable, and registering probes once
+//! synchronously before failing; the re-grab of still-tracked hotkeys runs on
+//! the next [`GlobalHotkey::pump`]. Call `pump` once per egui update.
+//!
+//! The stored egui context requests a repaint when an OS event arrives between
+//! frames. It is set from the handle-creation context, so with several windows
+//! the most recently created handle wins.
+//!
+//! Keys egui cannot name, and Super-based grabs without a dedicated Super
+//! modifier, are built with `HotKey::from_str` directly instead of the egui
+//! helper. Validity against the OS grab table is checked at registration time,
+//! so unsupported keys surface as a registration error rather than a conversion
+//! failure.
 
 mod service;
 

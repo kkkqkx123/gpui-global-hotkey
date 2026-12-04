@@ -56,6 +56,10 @@ fn main() {
 
 框架无关程序直接使用 `global-hotkey-core`：用 `GlobalHotkeyBackend::new` 构造后端，注册 `HotKey`，在自己的泵送循环里读取 OS 事件。
 
+## 框架集成
+
+三宿主在进程内共享同一服务（后端加注册表加桥接通道），因为 OS 回调只能安装一次；同进程只用内核或单一宿主系列，否则第二个栈会收不到事件。GPUI 宿主经桥接任务泵送而无需显式泵送，可分发动作或回调；egui 宿主每轮更新泵送一次并在事件到达时请求重绘；CPUI 宿主每帧在 UI 回调顶部泵送一次，还可触发动作。按键转换按框架区分，`from_str` 作为 Super 与未命名键的逃生口，`hotkey!` 宏由每个宿主重导出。注册表查询覆盖预检，`clear` 加丢弃覆盖释放；仅在需要提前释放抓键时才需在退出前释放。
+
 ## 选择 GPUI flavor（仅 host crate）
 
 恰好选择一个，且必须与应用自身构建所用的 GPUI 一致——host 接受该 flavor 的 `gpui::App` 并分发该 flavor 的 `Action`。`global-hotkey-core` 没有 flavor：它完全不依赖 UI 框架。
@@ -89,11 +93,14 @@ global-hotkey-host-gpui = { version = "0.1", default-features = false, features 
 cargo run -p hotkey-gpui-examples --bin hotkey_demo
 ```
 
-`hotkey_probe` 是无窗口验证探针（register / unregister / conflict / availability），以退出码供脚本断言：
+`hotkey_probe` 是无窗口验证探针（register / unregister / conflict / list / stress / recheck / availability），以退出码供脚本断言：
 
 ```bash
 cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --probe
 cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --register
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --list
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --stress --count 4
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --recheck
 ```
 
 ## 许可证

@@ -73,6 +73,20 @@ Framework-free programs use `global-hotkey-core` directly: build the backend
 with [`GlobalHotkeyBackend::new`](https://docs.rs/global-hotkey-core), register
 `HotKey`s, and read OS events out of their own pump.
 
+## Framework integration
+
+All three hosts share one process-wide service per process (backend plus
+registry plus bridge channel) because the OS handler installs once; use
+either the core or a single host family per process, otherwise the second
+stack would miss events. The GPUI host pumps through a bridge task and needs
+no explicit pump, dispatching as actions or callbacks; the egui host pumps
+once per update and requests a repaint on arrival; the CPUI host pumps once
+per frame at the top of the UI callback and can also trigger actions. Key
+conversion stays per framework, with `from_str` as the escape hatch for
+Super and unnamed keys, and the `hotkey!` macro is re-exported from every
+host. Registry queries cover pre-checks, `clear` plus drop covers release, and
+releasing before exit is only needed when grabs must go away early.
+
 ## GPUI flavors (host crate only)
 
 Select exactly one flavor, and select the one the application itself builds
@@ -137,11 +151,14 @@ cargo run -p hotkey-gpui-examples --bin hotkey_demo
 ```
 
 `hotkey_probe` is a windowless verification probe (register / unregister /
-conflict / availability) with exit codes for scripted checks:
+conflict / list / stress / recheck / availability) with exit codes for scripted checks:
 
 ```bash
 cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --probe
 cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --register
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --list
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --stress --count 4
+cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --recheck
 ```
 
 ## License

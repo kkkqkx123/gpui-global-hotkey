@@ -32,7 +32,10 @@
 //! at most one recheck while unavailable, and registering probes once
 //! synchronously before failing; the re-grab of still-tracked hotkeys runs on
 //! the next [`GlobalHotkey::pump`]. Call `pump` once per CPUI frame at the top
-//! of `App::ui`.
+//! of `App::ui`. Use either the core or a single host family per process; the
+//! OS handler installs once, so a second stack would miss events. Releasing
+//! before exit is optional: drop registrations or call clear only when grabs
+//! must go away early.
 //!
 //! A stored waker wakes the event loop between frames. Every `pump` refreshes
 //! it, so with several windows the most recently pumping window wins; that is
@@ -49,4 +52,5 @@ pub use global_hotkey_core::{
     Code, GlobalHotkeyBackend, HotKey, HotKeyModifiers, HotkeyBackend, HotkeyEvent, HotkeyState,
     Modifiers, PlatformHotkeyBackend,
 };
+pub use global_hotkey_core::hotkey;
 pub use service::{GlobalHotkey, HotkeyRegistration, hotkey_from_cpui};

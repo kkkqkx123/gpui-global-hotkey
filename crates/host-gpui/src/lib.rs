@@ -30,7 +30,10 @@
 //! reconciled lazily without a resident listener. Querying availability schedules
 //! at most one recheck while unavailable, and registering probes once
 //! synchronously before failing, so a session that gains a display after startup
-//! re-grabs still-tracked hotkeys.
+//! re-grabs still-tracked hotkeys. Use either the core or a single host family
+//! per process; the OS handler installs once, so a second stack would miss
+//! events. Releasing before exit is optional: drop registrations or call clear
+//! only when grabs must go away early.
 //!
 //! Keys the GPUI keystroke type cannot name, and Super-based grabs on platforms
 //! without a dedicated Super modifier, are built with `HotKey::from_str`
@@ -66,4 +69,5 @@ pub use global_hotkey_core::{
     Code, GlobalHotkeyBackend, HotKey, HotKeyModifiers, HotkeyBackend, HotkeyEvent, HotkeyState,
     Modifiers, PlatformHotkeyBackend,
 };
+pub use global_hotkey_core::hotkey;
 pub use service::{GlobalHotkey, HotkeyRegistration, hotkey_from_keystroke};

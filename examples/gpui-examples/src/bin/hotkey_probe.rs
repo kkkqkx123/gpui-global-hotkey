@@ -8,7 +8,18 @@
 //! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --register [--hotkey ctrl+alt+g] [--timeout 10]
 //! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --unregister [--hotkey ctrl+alt+g]
 //! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --conflict [--hotkey ctrl+alt+g]
+//! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --list [--hotkey ctrl+alt+g]
+//! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --stress [--count 4]
+//! cargo run -p hotkey-gpui-examples --bin hotkey_probe -- --recheck [--hotkey ctrl+alt+g]
 //! ```
+//!
+//! `list` checks the process registry (`is_registered`/`len`/`is_empty`)
+//! without waiting for a key press, `stress` bulk-registers a function-key
+//! range then proves `clear` released every grab, and `recheck` prints the
+//! availability before and after the lazy re-probe plus a register round
+//! trip. Unsupported portal triggers (pure modifiers, unmapped keys) fail
+//! at registration with the key name, so they surface here as exit 1
+//! instead of binding nothing.
 //!
 //! Exit codes: 0 = the asserted behavior held, 1 = it did not (timeout, a
 //! duplicate registration unexpectedly succeeded, …), 2 = bad usage.
@@ -28,22 +39,23 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: hotkey_probe --probe | --register | --unregister | --conflict \
-                 [--hotkey KEY] [--timeout SECS]"
+                "usage: hotkey_probe --probe | --register | --unregister | --conflict | --list | --stress | --recheck \
+                 [--hotkey KEY] [--timeout SECS] [--count N]"
             );
             return ExitCode::from(2);
         }
     };
     if mode == "help" {
         eprintln!(
-            "usage: hotkey_probe --probe | --register | --unregister | --conflict \
-             [--hotkey KEY] [--timeout SECS]"
+            "usage: hotkey_probe --probe | --register | --unregister | --conflict | --list | --stress | --recheck \
+             [--hotkey KEY] [--timeout SECS] [--count N]"
         );
         return ExitCode::from(2);
     }
 
     let mut hotkey_spec: Option<String> = None;
     let mut timeout = 10u64;
+    let mut count = 4usize;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--hotkey" => match args.next() {
@@ -57,6 +69,13 @@ fn main() -> ExitCode {
                 Some(v) => timeout = v,
                 None => {
                     eprintln!("--timeout requires a number");
+                    return ExitCode::from(2);
+                }
+            },
+            "--count" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(v) => count = v,
+                None => {
+                    eprintln!("--count requires a number");
                     return ExitCode::from(2);
                 }
             },
@@ -81,7 +100,14 @@ fn main() -> ExitCode {
     let spec_in_loop = hotkey_spec.clone();
     let mode_in_loop = mode.clone();
     gpui_kit::application().run(move |cx| {
-        let code = run_mode(&mode_in_loop, &spec_in_loop, timeout, &fired_in_loop, cx);
+        let code = run_mode(
+            &mode_in_loop,
+            &spec_in_loop,
+            timeout,
+            count,
+            &fired_in_loop,
+            cx,
+        );
         outcome_in_loop.store(code, Ordering::SeqCst);
         if mode_in_loop != "register" || code != 0 {
             // In register mode a zero code means "registered, waiting for the
@@ -105,6 +131,7 @@ fn run_mode(
     mode: &str,
     hotkey_spec: &str,
     timeout: u64,
+    count: usize,
     fired: &Arc<AtomicBool>,
     cx: &mut gpui_kit::App,
 ) -> i32 {
@@ -246,6 +273,139 @@ fn run_mode(
                 Err(error) => {
                     println!("duplicate registration rejected as expected: {error}");
                     0
+                }
+            }
+        }
+        "list" => {
+            if !hk.is_available() {
+                eprintln!("backend unavailable; nothing to register against");
+                return 1;
+            }
+            let other_spec = if hotkey_spec != "ctrl+alt+h" {
+                "ctrl+alt+h"
+            } else {
+                "ctrl+alt+j"
+            };
+            let other = match HotKey::from_str(other_spec) {
+                Ok(hotkey) => hotkey,
+                Err(error) => {
+                    eprintln!("invalid hotkey {other_spec:?}: {error}");
+                    return 2;
+                }
+            };
+            if !hk.is_empty() || hk.len() != 0 {
+                eprintln!("fresh probe should start with an empty registry");
+                return 1;
+            }
+            let first = match hk.on_hotkey_with(hotkey.clone(), |_, _| {}) {
+                Ok(reg) => reg,
+                Err(error) => {
+                    eprintln!("first registration failed: {error}");
+                    return 1;
+                }
+            };
+            if !hk.is_registered(&hotkey) || hk.len() != 1 {
+                eprintln!("registry did not track the first hotkey");
+                return 1;
+            }
+            let second = match hk.on_hotkey_with(other.clone(), |_, _| {}) {
+                Ok(reg) => reg,
+                Err(error) => {
+                    eprintln!("second registration failed: {error}");
+                    return 1;
+                }
+            };
+            if hk.len() != 2 || !hk.is_registered(&other) {
+                eprintln!("registry did not track the second hotkey");
+                return 1;
+            }
+            first.unregister();
+            if hk.is_registered(&hotkey) || hk.len() != 1 {
+                eprintln!("registry did not release the first hotkey");
+                return 1;
+            }
+            second.unregister();
+            if !hk.is_empty() {
+                eprintln!("registry should be empty after unregistering both");
+                return 1;
+            }
+            println!("list tracking ok: register x2 -> unregister x2");
+            0
+        }
+        "stress" => {
+            if !hk.is_available() {
+                eprintln!("backend unavailable; nothing to register against");
+                return 1;
+            }
+            let want = count.clamp(1, 12);
+            let mut held = Vec::new();
+            for index in 1..=want {
+                let spec = format!("ctrl+alt+F{index}");
+                let key = match HotKey::from_str(&spec) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        eprintln!("invalid hotkey {spec:?}: {error}");
+                        return 2;
+                    }
+                };
+                match hk.on_hotkey_with(key, |_, _| {}) {
+                    Ok(reg) => held.push(reg),
+                    Err(error) => {
+                        eprintln!("stress register {spec} failed: {error}");
+                        return 1;
+                    }
+                }
+            }
+            if hk.len() != held.len() {
+                eprintln!("registry length does not match bulk registration");
+                return 1;
+            }
+            println!("stress registered {want}");
+            hk.clear();
+            drop(held);
+            if !hk.is_empty() {
+                eprintln!("registry should be empty after clear");
+                return 1;
+            }
+            match hk.register(hotkey) {
+                Ok(_reg) => {
+                    std::mem::forget(_reg);
+                    println!("stress re-register after clear ok");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("re-register after clear failed: {error}");
+                    1
+                }
+            }
+        }
+        "recheck" => {
+            let before = hk.is_available();
+            println!("recheck before: {before}");
+            let after = hk.is_available();
+            println!("recheck after: {after}");
+            if after {
+                match hk.register(hotkey) {
+                    Ok(reg) => {
+                        reg.unregister();
+                        println!("recheck register round trip ok");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("registration failed after recheck: {error}");
+                        1
+                    }
+                }
+            } else {
+                match hk.register(hotkey) {
+                    Ok(_reg) => {
+                        eprintln!("registration unexpectedly succeeded while unavailable");
+                        1
+                    }
+                    Err(error) => {
+                        println!("unavailable registration failed as expected: {error}");
+                        0
+                    }
                 }
             }
         }

@@ -28,7 +28,10 @@
 //! reconciled lazily without a resident listener. Querying availability schedules
 //! at most one recheck while unavailable, and registering probes once
 //! synchronously before failing; the re-grab of still-tracked hotkeys runs on
-//! the next [`GlobalHotkey::pump`]. Call `pump` once per egui update.
+//! the next [`GlobalHotkey::pump`]. Call `pump` once per egui update. Use either
+//! the core or a single host family per process; the OS handler installs once,
+//! so a second stack would miss events. Releasing before exit is optional: drop
+//! registrations or call clear only when grabs must go away early.
 //!
 //! The stored egui context requests a repaint when an OS event arrives between
 //! frames. It is set from the handle-creation context, so with several windows
@@ -46,4 +49,5 @@ pub use global_hotkey_core::{
     Code, GlobalHotkeyBackend, HotKey, HotKeyModifiers, HotkeyBackend, HotkeyEvent, HotkeyState,
     Modifiers, PlatformHotkeyBackend,
 };
+pub use global_hotkey_core::hotkey;
 pub use service::{hotkey_from_egui, GlobalHotkey, HotkeyRegistration};
